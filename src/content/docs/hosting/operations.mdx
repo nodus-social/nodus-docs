@@ -1,24 +1,143 @@
 ---
-title: Operations & Upgrades
-description: Forward-only migrations, atomic SSR swaps, disk hygiene, health endpoints, and automated retention.
+title: 4.1 Upgrades, Migrations & Atomic SSR Swaps
+description: Safe forward-only SQL migrations, rolling container updates, tight-disk image pruning, and atomic /usr/local/bin/nodus-server SSR swaps with rollback backups.
 ---
 
-## Safe Rollouts & Migrations
+import { Steps, Aside } from "@astrojs/starlight/components";
 
-Database migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`) are forward-only and run transactionally at startup (or explicitly via `--migrate-only`).
+Nodus schema migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`) are **forward-only and additive within a release**, allowing rolling updates across containers and hosts without taking the entire instance offline. Follow the order below so database state, backend roles, and the SSR shell stay compatible throughout every rollout.
 
-- Prune unused Docker images (`docker image prune -f`) before and after pulling new role tags on tight root disks.
-- When deploying `nodus-web` to a separate SSR host, stream `/usr/local/bin/nodus-web-server` and `/srv/nodus` via `docker cp` without unpacking onto a small backend `/` disk, keep a timestamped backup of `/usr/local/bin/nodus-server`, atomically swap, restart `nodus-ssr.service`, and verify `systemctl is-active nodus-ssr.service`.
+## Upgrade Sequence Overview
 
-## Health Endpoints & Control Triggers
+```mermaid
+flowchart LR
+  Backup["1. pg_dump &amp; Env Backup"] --> Prune["2. docker image prune -f"]
+  Prune --> Migrate["3. --migrate-only"]
+  Migrate --> Backend["4. Rolling Role Restart"]
+  Backend --> SSR["5. Atomic SSR Swap"]
+  SSR --> Verify["6. /readyz &amp; journalctl"]
+```
 
-Every HTTP role exposes:
+## 1. Forward-Only Migrations (`--migrate-only`)
 
-- `GET /healthz` — process liveness.
-- `GET /readyz` — returns `503` whenever Postgres is unreachable or `_sqlx_migrations` has any unapplied or failed row (`INV-HOST-03`).
+Every backend service runs pending migrations on startup inside a transaction, but in multi-replica deployments it is cleaner to apply migrations **once before restarting replicas** so two containers do not race on DDL locks:
 
-Background workers (`scan`, `prune`, `calc`, `sync-listener`) expose an optional gRPC `Control` listener on `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` to trigger immediate passes (for `sync-listener`: `""`, `"sync"`, or `"reconcile"`).
+### Docker Compose
 
-## Automated Retention (`nodus-prune`)
+```sh
+cd /etc/nodus
 
-`nodus-prune` runs hourly to remove expired media orphans (24 h grace), purge account tombstones, prune stale 7-day link previews, drop unreferenced cached remote statuses older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`, never touching followed authors or local interactions), and compact NSP `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` while atomically advancing `sync_meta.log_floor_seq`.
+# Take a safety snapshot first
+docker compose -f compose.yml exec -T postgres \
+  pg_dump -U nodus -Fc nodus > /var/backups/nodus-$(date +%F-%H%M).dump
+
+# Pull new backend images (prune old layers first if disk space is tight)
+docker image prune -f
+docker compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+
+# Apply pending SQL migrations explicitly and exit
+docker compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
+```
+
+### Umbrella Binary / Systemd
+
+```sh
+sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local/bin/nodus api --migrate-only'
+```
+
+## 2. Rolling Backend Restarts & Tight Disk Hygiene
+
+After `--migrate-only` exits `0`, roll the backend roles and verify `/readyz` returns `200 ok`:
+
+```sh
+docker compose -f /etc/nodus/compose.yml up -d \
+  propagator docs sync-provider api media feed scan prune calc sync-listener
+
+# Verify readiness on the API listener
+curl -fsS http://127.0.0.1:3000/readyz
+
+# Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
+docker image prune -f
+df -h /
+```
+
+<Aside type="caution" title="Never extract nodus-web onto a small backend host root disk">
+  The `ghcr.io/nodus-social/nodus-web:main` image carries the full SSR server binary, compiled WASM/CSS assets, and Caddy. On backend hosts with tight `/` partitions (~7–8 GB), unpacking it to disk can fill `/` and crash running containers. Stream it directly off `docker cp` instead.
+</Aside>
+
+## 3. Atomic Extraction & Swap of `nodus-web` (Separate SSR Host)
+
+When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host executing **`/usr/local/bin/nodus-server`** (`root:root`, `0755`) and serving **`/srv/nodus/`**, use this streaming swap pattern. It creates a timestamped backup for instant rollback and never unpacks the image onto the backend host's `/`:
+
+<Steps>
+1. **Pull `nodus-web` briefly on the Docker host and create a stopped container**
+
+   ```sh
+   docker image prune -f
+   docker pull ghcr.io/nodus-social/nodus-web:main
+   cid=$(docker create ghcr.io/nodus-social/nodus-web:main)
+   ```
+
+2. **Stream binary and `/srv/nodus` assets to a staging directory on a host with space**
+
+   ```sh
+   STAGE=/tmp/nodus-web-extract
+   rm -rf "$STAGE" && mkdir -p "$STAGE"
+
+   docker cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
+   docker cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
+
+   docker rm "$cid"
+   docker rmi ghcr.io/nodus-social/nodus-web:main
+   docker image prune -f
+   ```
+
+3. **Atomically swap `/usr/local/bin/nodus-server` and `/srv/nodus` with a timestamped backup**
+
+   Run on the SSR host (adjust paths if staging over `scp`/SSH stream):
+
+   ```sh
+   TS=$(date +%Y%m%d-%H%M%S)
+   install -m 0755 -o root -g root "$STAGE/nodus-web-server" "/usr/local/bin/nodus-server.new"
+   cp -a /usr/local/bin/nodus-server "/usr/local/bin/nodus-server.bak-$TS"
+   mv -f "/usr/local/bin/nodus-server.new" /usr/local/bin/nodus-server
+
+   # Swap static assets and preserve ownership expected by Caddy / SSR
+   rsync -a --delete "$STAGE/nodus/" /srv/nodus/
+   chown -R caddy:caddy /srv/nodus
+
+   systemctl restart nodus-ssr.service
+   rm -rf "$STAGE"
+   ```
+
+4. **Verify service health and clean logs**
+
+   ```sh
+   systemctl is-active nodus-ssr.service
+   journalctl -u nodus-ssr.service -n 40 --no-pager
+   curl -fsSI https://nodus.example/ | head -n 10
+   ```
+</Steps>
+
+<Aside type="tip" title="Multi-line SSH commands into fish hosts">
+  If your jump/hypervisor host uses `fish` as its default login shell, wrap multi-line heredoc rollouts in `ssh root@edge-host bash -s <<'EOF' ... EOF` so POSIX shell syntax (`$()`, `&&`, variable assignment) executes reliably.
+</Aside>
+
+## 4. Rollback Procedures
+
+- **SSR binary rollback:** Because the old binary is preserved at `/usr/local/bin/nodus-server.bak-<timestamp>`, rolling back takes seconds:
+  ```sh
+  mv -f /usr/local/bin/nodus-server.bak-<timestamp> /usr/local/bin/nodus-server
+  systemctl restart nodus-ssr.service
+  ```
+- **Backend image rollback:** Pin your previous image tag (for example `sha-<short>` or `v0.x.y`) in `compose.yml` and run `docker compose up -d`. Because migrations are additive within a release, rolling back one minor/patch release usually requires no database downgrade.
+- **Database restore (disaster recovery only):** Restore your `pg_dump -Fc` snapshot into a clean database with `pg_restore -U nodus -d nodus --clean --if-exists /var/backups/nodus-<ts>.dump`. Never attempt to manually edit `_sqlx_migrations` rows unless directed by release notes.
+
+## 5. Dependency Push Order (Source Builds)
+
+If you build Nodus images from source or CI forks instead of pulling `ghcr.io/nodus-social/*`, always push repositories in dependency order because downstream CI checks out upstream `main`:
+
+1. `sdk/` and `server-sdk/` first
+2. `recommender/`, `nodus-backend/`, and `web/` second
+
+**Next:** [4.2 Health Checks, Pruning & Troubleshooting →](../monitoring-and-maintenance/)

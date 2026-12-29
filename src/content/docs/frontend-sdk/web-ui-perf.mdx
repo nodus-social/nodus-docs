@@ -1,19 +1,122 @@
 ---
-title: UI, A11y & Mobile Performance
-description: Memoization, blurhash aspect-ratio framing, per-image sensitivity, Tab navigation a11y, and nodus-ui guard tests.
+title: "3.2 Mobile Performance & Scroll Stability"
+description: How nodus-web stays smooth on mobile CPUs via Memo::new over global revision() counters, HYDRATED double-mount prevention, cached 12x12 BlurHash placeholders, opaque sticky bars, and CSS containment.
 ---
 
-## Mobile Performance
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
-- Memoize (`Memo::new`) reactive reads driven by global `revision()` counters (`StatusCard`, `TimelineScreen`, `bridge`, `provider`, `misskey::reactions`).
-- Guard newly scrolled-in `StatusCard`s against double-mounting after hydration (`HYDRATED` flag).
-- Cache 12×12 blurhash placeholders in `nodus-ui::blurhash` rendered at `background-size: 100% 100%`, and precompute original post HTML once in `StatusBody`.
-- Keep sticky/fixed mobile top & bottom bars opaque without `backdrop-blur`, and keep `[contain:layout_style]` on status cards.
+Social timelines are hostile to naive reactive frameworks: dozens of rich cards mount while scrolling, reactions and boosts tick live, avatars carry decorations, and mobile GPUs punish expensive compositing layers. `nodus-web` encodes concrete engineering rules across `nodus-web-client` and `nodus-ui` to keep scrolling steady at mobile frame budgets without layout jumps.
 
-## Per-Image Sensitivity & Keyboard Tab A11y
+## Memoizing Global `revision()` Counters (`Memo::new`)
 
-Images render at natural aspect ratios (`aspect-ratio: auto W / H; object-contain`) with identical boxing between blurred and revealed states so uncensoring causes zero layout shift. `nodus-ui::sensitive` remembers reveal/hide state across remounts on `wasm32` while remaining stateless on SSR.
+Because `nodus-sdk` notifies `AppState` changes through a coarse `revision()` counter in the Leptos bridge, a naïve card reading `revision()` directly re-evaluates on *every* unrelated status update, notification arrival, or background tick.
 
-Keyboard Tab navigation uses inset `focus-visible` rings on media/overlays, non-interactive blurred tiles behind `SensitiveOverlay`, `request_animation_frame` focus handoff after uncensoring (first press uncensors, second opens the image), and `Escape` + outside `pointerdown` dismissal for reaction and emoji pickers.
+`nodus-web` breaks that blast radius by wrapping derived reads in **`Memo::new(...)`** so downstream DOM patches only run when the *sliced value* for that card or screen actually changes:
 
-Preserve the daisyUI theme and all `nodus-ui` guard tests (`cargo test -p nodus-ui`, `INV-WEB-02`).
+| Module | What Gets Memoized | Benefit |
+| --- | --- | --- |
+| `StatusCard` | Individual status snapshot & interaction flags | Liking post A never re-renders post B |
+| `TimelineScreen` | Visible ID list & pagination state | Unrelated store updates do not rebuild the list |
+| `state/bridge/` | Scoped projections from `AppState` handles | Isolates SDK mutations behind equality checks |
+| `provider` | Active session / capability / host lookups | Static chrome stays untouched across timeline ticks |
+| `misskey::reactions` | Per-status reaction counts & viewer choice | Live reaction arrivals update only the affected bar |
+
+```mermaid
+flowchart LR
+  SDK["Sdk::dispatch(Command)"] --> Rev["bridge::revision() bump"]
+  Rev --> MemoA["Memo::new (Status A)"]
+  Rev --> MemoB["Memo::new (Status B)"]
+  MemoA -->|"changed"| PatchA["Patch Status A DOM only"]
+  MemoB -->|"equal"| SkipB["Skip DOM work"]
+```
+
+<Aside type="tip" title="Handle::batch Complements Memo::new">
+  Inside `nodus-sdk`, `AppState::batch` already collapses multi-step updates (inserting statuses, updating a `TimelinePage`, and clearing pagination flags) into a single `revision()` bump. Together, `batch` reduces *how often* memos run and `Memo::new` eliminates *unnecessary* DOM patches.
+</Aside>
+
+## Avoiding Post-Hydration Double-Mounts (`HYDRATED`)
+
+On initial SSR hydration, a status view defers mounting interactive-only client subtrees until after the hydration pass finishes so DOM nodes match the server paint byte for byte. Without a guard, however, every newly scrolled-in `StatusCard` *after* hydration would mount twice — first as an unmounted placeholder, then immediately flipping to mounted on the next tick.
+
+In `crates/web-client/src/routes/status/mod.rs`, a thread-local **`HYDRATED`** flag (`Cell<bool>`) records once initial hydration completes:
+
+```rust
+let (mounted, set_mounted) = signal(HYDRATED.with(std::cell::Cell::get));
+```
+
+- During initial hydration (`HYDRATED == false`), SSR markup matches cleanly with zero hydration mismatch warnings.
+- Once hydrated (`HYDRATED == true`), every subsequent `StatusCard` scrolled or navigated into view starts mounted immediately in a single pass — halving work during fast mobile flings.
+
+## Cached 12×12 BlurHash Placeholders (`nodus-ui::blurhash`)
+
+Decoding BlurHash strings synchronously during scrolling wastes CPU, especially when the same placeholder hash appears across boosts, quotes, and feed refreshes. `web/crates/ui/src/blurhash.rs` solves this once for both SSR and `wasm32`:
+
+- Decodes each hash into a tiny **`12 × 12`** RGBA buffer (`PLACEHOLDER_SIZE = 12`) and encodes a compact base64 PNG data URI.
+- Stores results — **including `None` for malformed hashes** — inside a process-wide `OnceLock<Mutex<HashMap<String, Option<String>>>>` capped at **`CACHE_CAPACITY = 512`** entries (clearing cleanly when full).
+- Emits `background-size: 100% 100%; background-repeat: no-repeat; background-position: center;` so server and browser paint the exact same placeholder with zero swap flicker on mount.
+- Repeat lookups and repeated invalid hashes return straight from the cache without re-running `blurhash::decode`.
+
+## One-Shot Precomputed `StatusBody` HTML
+
+Sanitizing and linkifying post HTML is relatively expensive in WebAssembly. Instead of re-running the sanitizer whenever a card's reaction bar, favourite count, or sensitive toggle updates, **`StatusBody` precomputes the sanitized original post HTML once** per status body and reuses it across reactive updates.
+
+## Compositing & Layout Containment Rules
+
+<CardGrid>
+  <Card title="Opaque Sticky Mobile Bars" icon="laptop">
+    Sticky and fixed mobile top and bottom bars use **opaque** backgrounds **without `backdrop-blur`**. On mid-range mobile GPUs, `backdrop-filter: blur(...)` forces continuous re-rasterization of the scrolling timeline beneath the bar, causing noticeable jank.
+  </Card>
+  <Card title="CSS Layout &amp; Style Containment" icon="setting">
+    Every rendered status card and skeleton card carries **`[contain:layout_style]`** (`components/status/card/mod.rs` and `components/chrome/skeleton.rs`), telling the browser that layout and counter changes inside one card cannot invalidate siblings above or below.
+  </Card>
+</CardGrid>
+
+## Preventing Layout & Scroll Jumps
+
+Three coordinated invariants prevent the viewport from jumping while a reader scrolls:
+
+1. **Reserved media geometry:** attachment boxes reserve their final aspect ratio from `meta.original` / `meta.small` *before* the image bytes arrive, and keep identical boxing between blurred and revealed states (covered in depth in [3.3 Media Framing, Sensitive Content & Keyboard Accessibility](../web-a11y-and-media/)).
+2. **Skeleton geometry parity:** `StatusCardSkeletonList` and `AccountRowSkeletonList` use the same card padding, borders, and `[contain:layout_style]` as real rows, minimizing shift when cold SSR/backfill pages finish.
+3. **Stable reaction & control bars:** incoming live reaction counts update inline inside the existing card slot without unmounting the post body or changing the card's primary media container; `nodus-ui::sensitive` remembers reveal state across remounts so an incoming boost or like never snaps an open image shut and shrinks the card mid-scroll.
+
+## Concrete Performance Invariants & Locations
+
+Every performance rule maps to an exact module in `web/crates/`:
+
+| Invariant | File / Module | Failure Mode Prevented |
+| --- | --- | --- |
+| `Memo::new` over `revision()` | `StatusCard`, `TimelineScreen`, `bridge`, `provider`, `misskey::reactions` | Whole-timeline re-renders on a single like, boost, or reaction tick |
+| `HYDRATED` double-mount guard | `crates/web-client/src/routes/status/mod.rs` | Mounting newly scrolled-in cards twice after initial hydration |
+| 12×12 BlurHash LRU cache | `crates/ui/src/blurhash.rs` (`CACHE_CAPACITY = 512`) | Repeated CPU decoding of identical or malformed hashes during scroll |
+| Precomputed `StatusBody` HTML | `crates/ui/src/components/status/body/mod.rs` | Re-sanitizing post HTML on every counter or toggle update |
+| Opaque sticky/fixed mobile bars | Shell top & bottom navigation bars | Continuous `backdrop-blur` GPU re-rasterization over scrolling text |
+| `[contain:layout_style]` | `components/status/card/mod.rs`, `components/chrome/skeleton.rs` | Layout invalidation cascading across sibling timeline cards |
+| Pagination by `10` | Timelines, profiles, follower/following graphs | Oversized JSON islands, slow hydration, and high mobile heap usage |
+
+## How to Diagnose a Slow Frame or Scroll Jump
+
+When investigating jank on a real phone or throttled DevTools profile:
+
+1. **Check for un-memoized `revision()` reads.** If a single reaction update triggers dozens of card renders, trace which component read the global revision signal outside `Memo::new`.
+2. **Audit `backdrop-blur` on fixed/sticky chrome.** Even a single full-width translucent bar over a scrolling feed tanks frame rates on mobile WebKit and mid-tier Android GPUs.
+3. **Inspect image box shifts.** Confirm the attachment carries `meta.original` or `meta.small` dimensions and that both blurred and revealed containers compute identical `max-width: calc(50rem * W / H)` bounds.
+4. **Verify `HYDRATED` is true post-mount.** Newly appended cards after infinite scroll should mount interactive subtrees on their first pass rather than scheduling a deferred second mount.
+5. **Check skeleton parity.** Cold/backfill placeholders (`StatusCardSkeletonList`, `AccountRowSkeletonList`) should match real row heights closely so replacing them does not jump the scroll anchor.
+
+## Why `nodus-web` Avoids Heavy Virtualization Hacks
+
+Because timelines paginate strictly by **`10`**, cache entities in an LRU-bounded SDK store, keep `[contain:layout_style]` on every `<li>`, and never rasterize `backdrop-blur` over scrolling cards, native browser scrolling and Ctrl+F find-in-page work reliably without complex virtual-list height estimation bugs that break variable-height social posts and natural aspect-ratio images.
+
+## Quick Performance Checklist for `nodus-web` PRs
+
+- [ ] Does every reactive read driven by `revision()` sit inside `Memo::new`?
+- [ ] Does any new status card sub-widget respect `HYDRATED` so post-hydration mounts happen once?
+- [ ] Do sticky/fixed mobile bars avoid `backdrop-blur` and stay opaque?
+- [ ] Do status/skeleton list items retain `[contain:layout_style]`?
+- [ ] Are BlurHash placeholders generated via `nodus_ui::blurhash::placeholder_style` rather than bespoke decoders?
+- [ ] Are expensive HTML transforms hoisted outside reactive reaction/counter closures?
+- [ ] Do new pages paginate by `10` with pure `aria-hidden="true"` skeletons instead of loading banners?
+
+---
+
+**Next:** [3.3 Media Framing, Sensitive Content & Keyboard Accessibility →](../web-a11y-and-media/)

@@ -1,26 +1,89 @@
 ---
-title: Advanced Federation & Misskey Hybrid
-description: Solving unfollowed profiles, rich metadata, live timelines, and missing deletes without overwhelming remote hosts.
+title: "3.3 Peer Negotiation & Cross-Protocol Coexistence"
+description: "How Nodus dynamically selects the strongest protocol per remote host, handles hidden graphs transparently, keeps all layers consistent in Postgres, and hands off to Chapter 4 XML wire contracts."
 ---
 
-ActivityPub excels at pushing *new* activities to *followers*, but leaves gaps on unfollowed remote profiles, rich Misskey metadata (avatar decorations, roles, custom emoji reactions, `isCat`, per-image sensitivity), hidden graphs, and stale deletes.
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+Real Fediverse deployments never talk to just one kind of server. A single Nodus instance simultaneously peers with other Nodus instances, Misskey and Sharkey communities, Mastodon flagships, Pleroma/Akkoma nodes, and small single-user ActivityPub boxes.
+
+Rather than locking the whole server to the lowest common denominator, Nodus negotiates the **strongest mutually supported strategy per remote host**—and drops gracefully down the ladder whenever a capability is absent, denied, or paused.
+
+## Per-Host Protocol Selection Ladder
 
 ```mermaid
-flowchart LR
-  AP["ActivityPub Push (Inbox/Outbox)"] --> Hybrid["Nodus Hybrid Ingest"]
-  Misskey["Misskey Native API + Live WS"] --> Hybrid
-  Reconcile["Outbox Window &amp; Thread 404/410"] --> Hybrid
-  Hybrid --> Store["Canonical Postgres Store"]
-  Store --> NSP["Nodus Sync Protocol v1"]
+flowchart TD
+  PEER["Remote Host"] --> NSP{"NSP v1 manifest?"}
+  NSP -->|Yes| USE_NSP["NSP v1 (Level 2 or Level 1)"]
+  NSP -->|No| MK{"Misskey markers?"}
+  MK -->|Yes| USE_MK["Misskey Native Hybrid"]
+  MK -->|No| USE_AP["Polite AP Backfill"]
+  USE_NSP --> STORE["Postgres Store"]
+  USE_MK --> STORE
+  USE_AP --> STORE
 ```
 
-## Key Mechanisms
+Every branch converges on two unchanging rules:
 
-- **First-page synchronous fetch (10 items):** Cold loads fetch only `10` items synchronously (`SYNC_MAX_ITEMS = 10`, `MISSKEY_SYNC_LIMIT = 10`).
-- **Misskey native graph backfill:** Prefers `POST /api/users/{followers,following}` (`100`/page, `untilId` pagination) and falls back to ActivityPub `OrderedCollection`. Never diff-stops until `account_graph_backfill.completed_at IS NOT NULL` (`INV-FED-02`).
-- **Single-WebSocket live remote timeline:** Opens one shared WebSocket per active remote Misskey server, forwarding `noteUpdated/deleted` and `channel/noteDeleted` as SSE `event: delete`.
-- **Unfollowed delete reconciliation:** Complete outbox pages reconcile missing notes within the page window (60 s grace on page 1; 2+ dated notes on older pages), and focal thread fetches delete cached remote notes on HTTP `404`/`410`/`Tombstone`.
+1. **Baseline ActivityPub Push stays active underneath** for all control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and all non-public posts (`unlisted`, `private`, `direct`) per `INV-AP-02`.
+2. **All layers write into the exact same Postgres tables** keyed on canonical ActivityPub HTTPS URIs—upgrading a peer from Mastodon to Misskey or from ActivityPub to NSP v1 never forks or duplicates accounts or statuses.
 
-## Polite Host Budgets (`INV-FED-01`)
+| Remote Peer Profile | Selected Strategy | What Changes Automatically |
+| --- | --- | --- |
+| **Nodus peer (`allowlist` approved)** | NSP v1 Level 2 (`instance_public`, `origin_only: true`) | Live HTTP/3 SSE/WS stream, 3s coalesced counters, `suppress_ap_push: true`, 6h `reconcile/buckets` audits. |
+| **Nodus peer (general / unallowlisted)** | NSP v1 Level 2 (`watch` lease) | Instant edits/deletes for followed/browsed actors and threads; public AP pushes suppressed on covered scopes. |
+| **Stateless NSP peer (`dedup` only)** | NSP v1 Level 1 (`dedup`) | 1-RTT `reconcile/check` on open views + SHA-256 bucket reconciliation without leases or event log. |
+| **Misskey / Sharkey / Firefish** | Misskey Native Hybrid | `users/show`, `users/notes`, 100/page `users/{followers,following}`, single shared WS live timeline + `event: delete`. |
+| **Mastodon / Pleroma / Akkoma** | Polite AP Backfill | First-10 sync fetch, resumable `account_graph_backfill`, outbox/thread delete checks, `1.2s` host-serialized background walks. |
+| **Restricted / paused peer** | Baseline AP Push (+ cooldown) | Clamped `30s..=900s` `Retry-After` cooldowns (`INV-FED-01`), zero redundant scraping, read-time moderation gates enforced. |
 
-Background walks serialize to **at most 1 active graph walk per host**, wait `1.2s` between pages (`30` pages/burst), limit ActivityPub actor fetches to `2` concurrent with `250ms` spacing, and honor `429`/`503` `Retry-After` cooldowns clamped to `30s..=900s`.
+## Handling Asymmetric & Hidden Follower/Following Graphs
+
+A subtle failure mode in multi-protocol federation occurs when one peer hides its follower or following collection while the other does not (or when a user sets `followersVisibility` / `followingVisibility` to `followers` or `specified` on Misskey, or locks their graph on Mastodon):
+
+- **Respect explicit visibility flags:** Nodus stores `followers_visibility` and `following_visibility` from Misskey `users/show` and NSP `profiles` scopes. Hidden collections are **never** reconstructed by inverting known follow edges (`INV-SYNC-01` forbids leaking hidden graph edges on NSP).
+- **Unknown vs. zero totals:** When a remote `OrderedCollection` returns `403 Forbidden` or `404 Not Found`, Nodus leaves the stored total `unknown` (`NULL`) rather than rewriting it to `0` or retrying in a tight loop.
+- **UI transparency:** Clients surface real visibility states and loaded counts (e.g., `10 of 3338 loaded` with `x-nodus-backfill: pending`) rather than fabricating empty or truncated lists.
+- **No enumeration leaks:** Inbound NSP filters and ActivityPub reads return uniform `404` responses so callers cannot distinguish a hidden/private target from a nonexistent one.
+
+## Keeping All Layers Consistent in Postgres
+
+When four ingestion paths can update the same post or profile, consistency rules prevent older paths from corrupting newer data:
+
+| Conflict Scenario | Guard That Resolves It |
+| --- | --- |
+| **Delayed AP `Update` arrives after newer NSP event** | `_nodus_sync_version` comparison against `sync_remote_version` ignores `incoming_version <= local_version`. |
+| **Late AP `Create` arrives after NSP `tombstone` or thread `410`** | Recorded tombstone version / deletion blocks resurrection of the deleted status. |
+| **AP `Create` arrives before richer NSP `upsert`** | Same canonical `entity_uri` row is enriched in place with roles, decorations, blurhashes, and per-attachment sensitivity—zero duplicate rows or duplicate notifications. |
+| **Misskey `users/show` omits a field previously loaded via AP** | Optional fields like `roles` or `pinned` keep their existing stored values when omitted (`None`) instead of clearing them. |
+| **Concurrent background backfill vs. user browsing** | `HOST_BG_LOCKS` + `account_graph_backfill.next_cursor` keep paging safe; `INV-FED-02` forbids diff-stopping until `completed_at IS NOT NULL`. |
+| **Moderator blocks/pauses host while data is cached** | Read-time moderation gates hide content immediately across timelines, search, and NSP regardless of how the row arrived. |
+
+---
+
+## Bridge to Chapter 4: Machine-Checked XML Wire Contracts
+
+Narrative documentation explains *why* a protocol behaves the way it does, yet human prose drifts over time. To guarantee that Nodus's docs, `server-sdk/crates/sync-protocol`, and `nodus-backend` never fall out of sync, **Chapter 4** compiles canonical XML specs under `docs/spec/` into `protocol.json` and the generated reference pages below—verified automatically by `deno task spec:check` and Rust contract tests in CI.
+
+<CardGrid>
+  <Card title="Shared NSP v1 Types" icon="document">
+    Enums (`conformance_level`, `full_sync_policy`, `sync_scope`, `sync_op`, `entity_kind`, `filter_mode`, `gap_action`, `sync_error_code`) and wire DTOs matching `server-sdk/crates/sync-protocol` 1-to-1. → [Shared Types](../reference/shared-types/)
+  </Card>
+  <Card title="Level 1 & Level 2 Contracts" icon="puzzle">
+    Exact HTTP routes, parameters, and stream events for stateless reconciliation and stateful streaming. → [Dedup Contract](../reference/sync-dedup/) · [Stream Contract](../reference/sync-stream/)
+  </Card>
+  <Card title="Exchange Pairing Rules" icon="setting">
+    Idempotency, ordering guarantees, `prev_to_seq` continuity, and `410 cursor_expired` recovery sequences. → [Dedup Exchanges](../reference/dedup-exchange/) · [Stream Exchanges](../reference/stream-exchange/)
+  </Card>
+  <Card title="Invariant Verification Matrix" icon="approve-check">
+    Every `INV-*` invariant across all Nodus books paired with the exact test or code path that enforces it. → [Invariants](../reference/invariants/)
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Related books">
+  For the Rust service crates implementing these contracts (`sync-provider`, `sync-listener`, `store`, `prune`, `api`), continue to [Backend Development — Service Crates & NSP](../../backend/services/). For container deployment and Caddy HTTP/3 routing, see [Server Hosting — Multi-Role & Ingress](../../hosting/multi-role/).
+</Aside>
+
+---
+
+**Next:** [Chapter 4 — Shared NSP v1 Types →](../reference/shared-types/)

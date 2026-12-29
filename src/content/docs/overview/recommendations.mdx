@@ -1,0 +1,117 @@
+---
+title: "2.3 Discovery & Privacy-Preserving Recommendations"
+description: "How Nodus's optional recommender helps you discover relevant accounts and posts using opt-in graph signals, diversity caps, decaying penalties, and zero surveillance tracking."
+---
+
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
+
+"Algorithmic feed" has become a dirty phrase on the social web—and for good reason. Commercial platforms optimize for outrage and time-on-site, shadow-track clicks across the web, lock the ranking weights inside black boxes, and trap users in repetitive filter bubbles.
+
+Nodus takes a completely different stance. Discovery is **optional** (operators can run Nodus without `nodus-recommender` at all), **opt-in** for background sync, **inspectable** down to its linear formula, and designed to help you find people genuinely worth following—not to maximize ad impressions.
+
+```mermaid
+flowchart LR
+  Signals["Opt-In Graph Signals"] --> Sim["Similarity (Top 50 Peers)"]
+  Sim --> Cand["Candidates (Top 500)"]
+  Cand --> Rank["Linear Rank + Diversity"]
+  Rank --> Feed["Feed Tab + Reason Text"]
+  Feed --> Feedback["Dismiss / Follow / Not Interested"]
+  Feedback --> Rank
+```
+
+## Opt-In Graph Signals (And Why Popularity Is Damped)
+
+Rather than reading private messages or buying external profile data, the recommender relies strictly on **social graph overlap** over public activity and your own opted-in actions:
+
+| Signal | What It Measures | Why It Helps |
+| --- | --- | --- |
+| **Co-follow** | Accounts you and a peer both follow | Strongest low-cost signal of shared taste (`w_co_follow = 0.55`). |
+| **Co-boost** | Public posts you and a peer both boosted | Crawlable public endorsements that work across both users and reference peers (`0.15`). |
+| **Co-favourite** | Posts you both favourited/bookmarked | Rarer, higher-intent endorsement—only available when you opt in to sync (`0.10`). |
+| **Co-reply** | People you and a peer both replied to | Signals participation in the same community conversations (`0.10`). |
+| **Reciprocity** | Mutual follows between two accounts | Mild tie-strength hint (`0.05`). |
+
+### Avoiding mega-account distortion
+
+On any social network, *everyone* follows a few giant news or official accounts. Without damping, overlapping on those mega-accounts would make almost everyone look similar. Nodus weights every overlap inversely by popularity:
+
+```text
+w_follow(i) = 1 / ln(e + followers_count(i))
+w_status(s) = 1 / ln(e + favourite_count(s))
+w_target(a) = 1 / ln(e + distinct_engagers(a))
+```
+
+Sharing a niche ceramics maker followed by 120 people carries far more signal than both following a 1-million-follower announcement account.
+
+<Aside type="note" title="Fair renormalisation for non-user peers">
+  Because Mastodon's `GET /api/v1/favourites` endpoint only answers for the
+  authenticated caller, non-user "reference" neighbours never expose
+  `co_fav`. Nodus divides each similarity score by the sum of weights for the
+  components that were *measurable* for that pair, so opted-in users do not
+  unfairly drown out reference neighbours solely due to missing data.
+</Aside>
+
+## Readable Linear Ranking
+
+Candidate accounts are not fed into an opaque neural black box. `nodus-feeds` scores the top 500 pre-materialized candidates with a small, inspectable linear model whose weights live directly in `model_version.weights`:
+
+- **Positive signals:** graph affinity (adjusted by taste decay and popularity lift), number of distinct similar users backing the candidate (`w_support`), account engagement prior (`w_eng`), recent posting activity (`w_fresh`), a gentle home-instance preference (`w_local`), matching post language (`w_lang`), and a capped stability bonus (`w_stable`) so lists do not jitter wildly between refreshes.
+- **Negative signals:** attention fatigue (`w_fatigue`) and decaying rejection penalties (`w_penalty`).
+- **Every item explains itself:** The feed returns human-readable reasons (such as shared follows) so you can judge *why* an account appeared.
+
+## Diversity, Instance Caps & Exploration
+
+Left alone, pure graph similarity converges on one tight cluster of friends from the same server. Nodus enforces three guardrails to keep discovery broad and healthy:
+
+1. **Per-instance cap:** At most **2 accounts from the same `instance_host`** may appear inside any 10 consecutive items.
+2. **MMR diversity re-ranking (`λ = 0.7`):** Each new pick trades off raw score against overlap with accounts already chosen above it (using Jaccard similarity over followee sets), pushing redundant picks down.
+3. **Controlled exploration (`5%`):** Roughly 5% of slots sample deterministically per user-day from ranks **51–200**, preventing your recommendations from freezing into a closed loop.
+
+## Decaying Penalties for `dismiss` & `not_interested`
+
+Saying "no" should be respected immediately—without turning a casual swipe into a permanent ban hammer:
+
+- **Decaying strength:** A `dismiss` starts at strength `3` with a **7-day half-life**. A `not_interested` starts at strength `5` with a **30-day half-life**.
+- **Evidence shrinkage:** Penalties are scaled by `n / (n + 3)`, where `n` is how many impressions you have had of that account. One impression yields `0.25`; twenty-five impressions yield `0.89`.
+- **Immediate respect rule:** Any fresh `not_interested` (younger than 30 days) is explicitly skipped in the candidate path, ensuring high graph affinity never overrides an explicit "no" the very next day. Older rejections gradually decay so renewed community overlap can eventually re-surface an account.
+
+## Attention-Fatigue Protection
+
+Repeatedly scrolling past the same recommended account without engaging is a quiet signal that you are tired of seeing it. Instead of rewarding raw page-load counts, Nodus computes `attention(u, c, 7d)` relative to **your own median dwell time** (capped at `3.0×` per impression, falling back to `1.0` when unmeasured or under 20 samples).
+
+Using the median instead of the mean prevents one browser tab left open overnight from distorting your baseline. And dwell measurement is strictly **opt-in**: one capped integer (milliseconds, max 120 s) on the impression row—never mouse trails, never scroll heatmaps, never pixel tracking.
+
+## Zero Surveillance Tracking & Real Controls
+
+<CardGrid>
+  <Card title="Never Collected" icon="error">
+    No direct messages, no follower-only posts, no media files, no third-party
+    analytics, no advertising IDs, no raw browser user-agent histories, and no
+    cross-site tracking cookies.
+  </Card>
+  <Card title="Independent Consent Switches" icon="approve-check">
+    **Background sync** (`PUT /api/v1/sync/token`) and **telemetry**
+    (`PATCH /api/v1/me/settings`) are separate switches. Turning sync off wipes
+    your stored token (encrypted with XChaCha20-Poly1305), deletes derived
+    similarity/affinity rows, and cancels queued jobs immediately.
+  </Card>
+  <Card title="Export & Real Deletion" icon="document">
+    `GET /api/v1/me/export` returns everything held about you—including derived
+    rows. `DELETE /api/v1/me` stops sync, revokes your token at the instance,
+    deletes telemetry and affinity, and purges your account row after 30 days.
+  </Card>
+  <Card title="Strict Content Boundaries" icon="shield">
+    Private, direct, followers-only, and suspended accounts or domains are
+    strictly excluded from crawling, candidate pools, and recommendation
+    snapshots.
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Want the backend math and worker internals?">
+  Book 4 dives into how `nodus-feed`, `nodus-calc`, PostgreSQL roles, and
+  `pgvector` migrations operate under the hood. Read
+  [Recommender Engine](../../backend/recommender/) when you are ready for the
+  engineering deep dive.
+</Aside>
+
+Next up: [3.1 How the Pieces Fit Together](../system-map/)

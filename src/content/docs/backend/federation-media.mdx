@@ -1,16 +1,83 @@
 ---
-title: Backfill, Media, Auth & Translation
-description: Remote backfill pipelines, Misskey live streaming, ffmpeg/blurhash variants, OAuth 2.1/OIDC, and LibreTranslate batching.
+title: 3.2 Backfill Workers, Media Pipeline & Translation
+description: Remote graph/outbox/thread backfill, Misskey live streaming, ffmpeg/ffprobe and BlurHash media processing, and batched LibreTranslate HTML caching.
 ---
 
-## Backfill & Live Remote Streaming
+import { Aside } from "@astrojs/starlight/components";
 
-- **`crates/api/src/backfill/graph.rs`:** Misskey-native `POST /api/users/{followers,following}` with ActivityPub `OrderedCollection` fallback; resolves local-domain users via `accounts::by_handle(pool, username, None)` instead of `upsert_remote`; emits `x-nodus-backfill: pending` while active.
-- **`crates/api/src/backfill/outbox/` & `thread/`:** Reconciles complete outbox windows for unfollowed deletions and cleans cached remote focal notes on `404`/`410`/`Tombstone`.
-- **`crates/api/src/remote_stream.rs`:** Maintains one shared WebSocket per active remote Misskey server, forwarding `noteUpdated/deleted` and `channel/noteDeleted` as SSE `event: delete`.
+Fediverse instances routinely encounter remote actors whose histories predate the first follow, media uploads in varied codecs, and posts written in unfamiliar languages. This chapter covers how `nodus-backend` fills remote gaps politely, transcodes media safely, and translates rich HTML without breaking mentions or links.
 
-## Media, Auth & Translation
+## Remote Backfill Workers (`crates/api/src/backfill/`)
 
-- **Media (`crates/media`):** Uses `ffmpeg`/`ffprobe` in `api` and `media` role images to generate variants, extract natural dimensions, and compute blurhash placeholders (including video thumbnails).
-- **Auth (`crates/auth`):** Built-in OAuth 2.1 + optional custom OIDC, invitations/approvals, and session IP security (`crates/auth/src/security.rs`).
-- **Translation:** Tokenizes HTML into translatable pieces, batches `format: "text"` calls with alternatives to LibreTranslate (preserving links, mentions, and custom emoji), and caches results in Postgres (`0087_translations.sql`).
+The backfill package is organized by collection type: `actor.rs`, `graph.rs`, `boosts.rs`, `misskey.rs`, `outbox/` (`page.rs`, `ingest.rs`, `mod.rs`), and `thread/` (`ancestors.rs`, `replies.rs`, `crawl.rs`, `parse.rs`, `misskey/`).
+
+### Follower & Following Graph Backfill (`graph.rs`)
+
+Remote graph walks balance **instant first-page UX** against **polite remote crawling**:
+
+- **Misskey-native fast path:** When an actor URI has the `/users/{id}` shape, Nodus prefers `POST /api/users/{followers,following}` (returning full user records with `untilId` cursor pagination). Otherwise — or if refused — it falls back to ActivityPub `OrderedCollection`.
+- **Two-speed limits:**
+  - Synchronous first-page load: `SYNC_MAX_ITEMS = 10` (ActivityPub) / `MISSKEY_SYNC_LIMIT = 10` (Misskey), bounded by `GRAPH_BUDGET = 6s` and `SYNC_MAX_PAGES = 1`.
+  - Background catch-up: `MISSKEY_PAGE_LIMIT = 100` per page, `BG_MAX_PAGES = 30` pages per burst, `BG_MAX_ITEMS = 5000`, `BG_BUDGET = 300s`.
+- **Persistent cursor (`0089_account_graph_backfill.sql`):** Stores `(account_id, kind, next_cursor, completed_at)` in `account_graph_backfill`. **Never** diff-stop a walk until `completed_at IS NOT NULL`.
+- **Local-domain invariant:** Users belonging to the local instance domain are resolved with `accounts::by_handle(pool, username, None)` instead of `upsert_remote`, preventing accidental duplicate shadow accounts.
+- **Active backfill signal:** API responses emit the HTTP header **`x-nodus-backfill: pending`** while a background walk is running so clients can show accurate progress states.
+- **Per-host serialization & cooldowns:** `HOST_BG_LOCKS` limits each remote host to **1 active background walk** at a time, sleeping `BG_PAGE_DELAY = 1200ms` between pages and `ACTOR_FETCH_DELAY = 250ms` between uncached ActivityPub actor fetches (`MAX_CONCURRENCY = 2`). HTTP `429`/`503` responses install a per-host cooldown respecting `Retry-After`, clamped to **`30s..=900s`**.
+
+### Outbox, Thread & Live Remote Streaming
+
+- **Outbox & thread reconciliation (`outbox/`, `thread/`):** Walks complete outbox windows to reconcile deletions for unfollowed remote accounts, and removes cached remote focal notes when the origin returns `404`, `410`, or a `Tombstone`.
+- **Boost backfill (`boosts.rs`):** Populates `status_boost` (`0094_status_boost_graph.sql`) with resumable cursors in `status_boost_backfill`.
+- **Remote Misskey live streaming (`crates/api/src/remote_stream.rs`):** Opens **at most one shared WebSocket** (`wss://{host}/streaming`) per active remote Misskey server regardless of how many signed-in viewers watch `local`, `hybrid`, or `global` (capped at `DEFAULT_MAX_HOSTS = 32`, `DEFAULT_IDLE_GRACE_SECS = 20s` after last viewer leaves). Incoming public notes sync into Postgres, and `noteUpdated/deleted` or `channel/noteDeleted` events are forwarded to clients as SSE `event: delete`.
+
+## Media Pipeline (`crates/media/`)
+
+Media blobs are **content-addressed** by `sha256(digest)` behind `trait BlobStore` (S3-compatible object storage or local filesystem in development). Uploads return HTTP `202` immediately with `processing_state = 'pending'` while background processing updates progress (`pending | processing | ready | failed`).
+
+### Three-Layer Variant Model
+
+| Layer | Format / Limit | Lifetime | Purpose |
+| --- | --- | --- | --- |
+| `preview` | WebP, max `1280px` | Semi-permanent (pruned with status) | Fast timeline/feed rendering |
+| `compressed` | WebP image / multi-res WebM video, max `4096px` | `24–72 h`, recreated on demand | Full inspection without archiving huge originals |
+| `lossless` | Untouched upload | Semi-permanent (**opt-in only**) | Archival copies for artists when permitted |
+
+Admins can control lossless defaults and permissions per account and per media kind (`lossless_images_default`, `lossless_videos_default`, `lossless_images_allowed`, `lossless_videos_allowed`) via `POST /api/v1/admin/accounts/{id}/lossless`. Denied requests fail explicitly rather than silently downgrading.
+
+### `ffmpeg`, `ffprobe` & BlurHash (`crates/media/src/process.rs`)
+
+Both the `api` and `media` role images ship `ffmpeg` and `ffprobe` (overridable via `NODUS_FFMPEG`):
+
+- **Dimension extraction:** Images decode metadata directly; videos (and `ffmpeg`-decodable formats such as AVIF) invoke `ffprobe` to record natural width and height inside `media_attachment.meta`, allowing the frontend to render exact `aspect-ratio` boxes without layout shift.
+- **BlurHash generation:** For videos and AVIF images, `process.rs` extracts a single scaled frame via `ffmpeg` and generates the BlurHash string paired with the full probed dimensions. The frontend caches 12×12 BlurHash placeholders to avoid re-decoding during scroll.
+
+## Piece-Based HTML Translation & Caching
+
+Mastodon status bodies contain HTML markup: `<a href="...">` links, `@mention` spans, hashtags, and inline custom emoji `<img>` tags. Passing raw HTML directly to a translation engine risks mangling attributes, translating usernames, or dropping emoji.
+
+Nodus uses **piece-based HTML tokenization** paired with **batched LibreTranslate requests**:
+
+```mermaid
+flowchart LR
+  HTML["Status HTML + Spoiler"]
+  TOK["Tokenize into text pieces & preserved tags"]
+  CACHE["Check Postgres translations cache"]
+  LT["Batched format: text LibreTranslate call"]
+  RE["Reassemble HTML (links/mentions/emoji intact)"]
+
+  HTML --> TOK
+  TOK --> CACHE
+  CACHE -->|"miss"| LT
+  LT --> RE
+  CACHE -->|"hit"| RE
+```
+
+- **Preservation:** Only visible text pieces are sent using `format: "text"` with alternatives enabled; links, mentions, hashtags, and custom emoji tags stay untouched in the token stream.
+- **PostgreSQL cache (`0087_translations.sql`, `crates/store/src/translations.rs`):** Keyed by `(content_hash, target_lang)` with `detected_language`, `content`, `spoiler`, `provider` (default `'libretranslate'`), and `last_accessed_at` indexed ascending so `nodus-prune` can evict cold entries.
+- **Production deployment note:** In production, LibreTranslate runs as a dedicated internal service (e.g. CT 103 at `http://10.0.1.20:5000/translate`), keeping ML inference completely isolated from `nodus-api`.
+
+<Aside type="tip" title="Why Alternatives Matter">
+  Requesting batched `format: "text"` translations with alternatives preserves punctuation and short-phrase context across inline markup boundaries while collapsing an entire multi-paragraph post into minimal network round trips.
+</Aside>
+
+Next: [3.3 OAuth 2.1, Custom OIDC, Invites & Session Security](../auth-and-security/).

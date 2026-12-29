@@ -1,12 +1,130 @@
 ---
-title: Backend Overview
-description: Architecture map of nodus-backend, nodus-server-sdk, and nodus-recommender.
+title: 1.1 Backend Architecture Story
+description: How nodus-backend, nodus-server-sdk, and nodus-recommender divide server responsibilities, crates, and data ownership.
 ---
 
-Nodus splits server-side engineering across three Rust workspaces:
+import { Aside, Card, CardGrid, FileTree } from "@astrojs/starlight/components";
 
-- **`server-sdk/` (`nodus-server-sdk`, edition 2024):** ActivityPub core, federation signatures, extensions, service auth, and `crates/sync-protocol` (feature `sync`, embedding `protocol.json` for conformance testing).
-- **`nodus-backend/` (edition 2021):** HTTP API, auth/OIDC, single-seam Postgres store & migrations (`0001`–`0097`), gRPC workers, federation & backfill, `sync-provider`, `sync-listener`, and `nodus` umbrella binary.
-- **`recommender/` (`nodus-recommender`, edition 2024):** Similarity, ranking, and `pgvector` migrations.
+Nodus does not put every server responsibility into one monolithic crate tree. Instead, server-side engineering is split across **three cooperating Rust workspaces** with clear dependency direction, independent database ownership, and distinct Rust editions.
 
-Start with [Workspace & Build Rules](./workspace/), then explore [Service Crates & NSP](./services/), [Storage & Migrations](./storage/), [Backfill, Media & Auth](./federation-media/), and [Recommender Engine](./recommender/).
+- **`server-sdk/` (`nodus-server-sdk`, edition 2024):** Shared ActivityPub core, HTTP signature verification, federation primitives, service-to-service authentication, extensions, and `crates/sync-protocol` (Nodus Sync Protocol v1 DTOs, SHA-256 reconciliation math, gap tracking, and the embedded `protocol.json` schema).
+- **`nodus-backend/` (edition 2021):** The instance server itself — Axum REST/streaming API, built-in OAuth 2.1 and custom OIDC auth, the single-seam PostgreSQL store and migrations (`0001`–`0097`), backfill workers, media transcoding, retention pruning, `propagator`, `sync-provider`, `sync-listener`, and the `nodus` umbrella binary.
+- **`recommender/` (`nodus-recommender`, edition 2024):** The decoupled recommendation engine (`nodus-feeds` read path and `nodus-calculator` background graph/ranking worker) with its own schema and `pgvector` migrations.
+
+## Workspace Dependency Map
+
+The dependency flow is strictly one-way. Shared contracts live in `sdk/` and `server-sdk/`; `nodus-backend` and `recommender` consume those libraries without importing each other's internals or migrations.
+
+```mermaid
+flowchart TD
+  SDK["nodus-server-sdk (ed 2024)"]
+  PROTO["sync-protocol & protocol.json"]
+  STORE["nodus-backend: crates/store"]
+  API["nodus-backend: crates/api & services"]
+  NSP["sync-provider & sync-listener"]
+  REC["nodus-recommender (ed 2024)"]
+  DB["PostgreSQL (separate schemas)"]
+
+  SDK --> PROTO
+  SDK --> API
+  PROTO --> NSP
+  STORE --> API
+  STORE --> NSP
+  API --> DB
+  REC --> DB
+```
+
+<Aside type="note" title="Independent Deployments">
+  `nodus-backend` and `nodus-recommender` are **independent deployments**. The instance server owns migrations `0001`–`0097`; the recommender owns its own tables and reads the instance's `follow` graph via a read-only database role (`SELECT` only). Running `nodus-backend` without the recommender still produces a complete federated Mastodon-compatible server.
+</Aside>
+
+## Core Architectural Principles
+
+Four rules explain almost every structural choice in the backend:
+
+1. **One SQL seam (`crates/store`).** Only `nodus-server-store` opens a `PgPool`, owns SQLx migrations, and writes SQL queries naming tables. Handlers, federation code, and auth logic call typed store functions.
+2. **Postgres as the durable queue.** Both `nodus-backend` and `nodus-recommender` avoid mandatory message brokers such as Kafka or RabbitMQ. Transactional queues (`federation_delivery` and `job` with `FOR UPDATE SKIP LOCKED`) commit atomically with the domain mutation that created them.
+3. **Valkey/Redis is degradable acceleration.** Home timeline sorted sets, cross-replica invalidation pub/sub (`nodus:invalidate`), token verification caches, and distributed recompute locks live in Valkey/Redis when configured. If it is absent or down, durable reads fall back to SQL.
+4. **Library-plus-thin-binary roles.** Every role (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`) puts its real `run()` and `plan()` logic in a library crate so both standalone role containers and the `nodus` umbrella binary execute the exact same code path.
+
+## Repository Layout at a Glance
+
+<FileTree>
+- server-sdk/crates/
+  - activitypub/
+  - activitypub-client/
+  - activitypub-core/
+  - extensions/
+  - federation/
+  - server/
+  - service/
+  - sync-protocol/
+- nodus-backend/
+  - crates/
+    - api/
+    - auth/
+    - calc/
+    - core/
+    - federation/
+    - feed/
+    - mail/
+    - media/
+    - proto/
+    - prune/
+    - runtime/
+    - scan/
+    - storage/
+    - store/
+    - telemetry/
+    - transport/
+  - services/
+    - api/
+    - calc/
+    - docs/
+    - feed/
+    - media/
+    - nodus/
+    - propagator/
+    - prune/
+    - scan/
+    - sync-listener/
+    - sync-provider/
+- recommender/
+  - cache/
+  - calculator/
+  - core/
+  - feeds/
+  - net/
+  - store/
+</FileTree>
+
+## One Request, Two Planes
+
+When a user creates a post, follows an account, or opens a timeline, the backend separates **fast user-facing work** from **unbounded background work**:
+
+- **Write path (`POST /api/v1/statuses`):** Authenticates the bearer token, validates scopes and visibility, commits the status row, and atomically enqueues outbound `federation_delivery` rows in Postgres. Fan-out to followers below `BIG_ACCOUNT_THRESHOLD` (`50_000`) runs outside the client request latency budget (or asynchronously via `home::fan_out` for Valkey with a 2 s cap).
+- **Read path (`GET /api/v1/timelines/home`):** Reads the Valkey sorted set (`home:{account_id}`) if `NODUS_VALKEY_URL` is configured, or falls back transparently to `statuses::home_page` in Postgres — merging posts from followed big accounts (`>= 50_000` followers) at read time so large authors never trigger massive write amplification.
+- **Discovery path (`nodus-feeds`):** Serves recommendations from precomputed `account_affinity` rows using bounded O(500) arithmetic, while `nodus-calculator` performs graph crawling, similarity passes, and offline model fitting out of band.
+
+## Book 4 Reading Map
+
+<CardGrid>
+  <Card title="Part 1 — Foundations" icon="document">
+    Start here, then read [1.2 Editions, Build Rules & Testing](./workspace/) and [1.3 Service Boundaries, IPC & the Umbrella Binary](./service-boundaries/).
+  </Card>
+  <Card title="Part 2 — Storage & Durability" icon="seti:db">
+    Walk through [2.1 The SQL Seam, ULIDs & Timelines](./storage/), [2.2 Schema Evolution & Key Tables](./migrations-and-schema/), and [2.3 Delivery Queue & Pruning](./delivery-and-pruning/).
+  </Card>
+  <Card title="Part 3 — Services & Subsystems" icon="rocket">
+    Deep dive into [3.1 Sync Provider, Listener & Tests](./services/), [3.2 Backfill, Media & Translation](./federation-media/), and [3.3 OAuth 2.1, OIDC & Session Security](./auth-and-security/).
+  </Card>
+  <Card title="Part 4 — Discovery Engine" icon="star">
+    Finish with [4.1 nodus-recommender: Similarity, Ranking & Diversity](./recommender/) before continuing to [Book 5: Frontend & SDK](../frontend-sdk/).
+  </Card>
+</CardGrid>
+
+## Cross-Book References
+
+If you are looking for wire-level specifications rather than Rust implementation details, visit [Book 3: Protocols & Wire Specs](../protocols/). For container topology, reverse proxy setup, and production deployment guardrails, see [Book 2: Hosting & Operations](../hosting/).
+
+Next: [1.2 Editions, Build Rules & Testing Discipline](./workspace/).

@@ -1,17 +1,89 @@
 ---
-title: Service Crates & NSP Services
-description: Library-plus-thin-binary role pattern and internals of nodus-sync-provider and nodus-sync-listener.
+title: 3.1 Sync Provider, Sync Listener & Contract Tests
+description: Walkthrough of server-sdk/crates/sync-protocol, services/sync-provider, services/sync-listener, and protocol.json conformance tests.
 ---
 
-Every deployed role pairs a reusable library crate with a thin binary wrapper so `services/nodus` (the umbrella binary) invokes the exact same `run()` / `plan()` path without drift. `crates/runtime` unifies logging, Postgres preparation, telemetry/gRPC control listeners, and graceful shutdown.
+import { Aside } from "@astrojs/starlight/components";
 
-## `services/sync-provider` (`0.0.0.0:3010`)
+Nodus Sync Protocol v1 (`nodus.sync.v1`) replaces bursty duplicate ActivityPub pushes for public state with a versioned, resumable, and reconcilable sync channel. Its Rust implementation spans three components: the shared pure crate **`server-sdk/crates/sync-protocol`**, the provider server **`services/sync-provider`**, and the subscriber worker **`services/sync-listener`**.
 
-- **`auth.rs`:** Verifies draft-cavage HTTP Signatures with SSRF guards and checks `remote_block` / `domain_pause`.
-- **`hub.rs`:** Topic-indexed serialize-once multiplexer (`Arc<str>`), `PgListener` on `nodus_sync_events` with 1 s poll fallback, and global dirty-status `interactions` coalescer (`3000ms` default).
-- **`routes.rs`:** Serves `/.well-known/nodus-sync` and every contract endpoint verified against `protocol.json` by `router_mounts_all_protocol_json_endpoints` (`SSE` + WebSocket upgrade on `GET /federation/sync/v1/stream`).
+For the wire specification itself, see [Book 3: Nodus Sync Protocol](../../protocols/nodus-sync/).
 
-## `services/sync-listener` (gRPC `Control`)
+## Shared Library: `server-sdk/crates/sync-protocol`
 
-- Seeds optional `NODUS_SYNC_PEERS` into `sync_subscription`.
-- Discovers peer manifests, opens/renews leases at 50% TTL, runs cold-start `snapshot` bootstrap for `instance_public`, tails SSE/WS with `GapTracker` and local write batching (`50` events / `250ms`), and executes Level 1 SHA-256 reconciliation on `410 cursor_expired` or periodic audits.
+Re-exported via `nodus-server-sdk` behind the `sync` feature flag, this edition-2024 crate guarantees both sides compute identical hashes, coalescing rules, and gap transitions:
+
+| Module | Key Exports & Responsibility |
+| --- | --- |
+| `types.rs` | Wire DTOs (`SyncManifest`, `Lease`, `DeltaEvent`, `DeltaBatch`, `SnapshotRequest`, `Reconcile*`, `Fetch*`, `GapNotice`, `HeartbeatFrame`, `WsClientMessage`, `WsServerMessage`, `SyncErrorBody`) and enums (`SyncScope`, `SyncOp`, `EntityKind`, `FilterMode`, `FullSyncPolicy`, `ConformanceLevel`, `GapAction`). |
+| `reconcile.rs` | Deterministic `bucket_index`, `build_bucket_digests`, `compute_bucket_digest` (SHA-256 over canonical entity tuples), `diff_buckets`, and `diff_inventory`. Default `DEFAULT_BUCKET_COUNT = 256`, capped at `MAX_BUCKET_COUNT = 4_096`. |
+| `coalesce.rs` | `coalesce_events` — collapses redundant catch-up events for the same entity before sending a delta batch. |
+| `gap.rs` | `GapTracker` and `BatchDecision` — tracks `prev_to_seq` continuity on the subscriber side to catch missed events or trigger delta catch-up. |
+| `schema.rs` | Embeds `PROTOCOL_SCHEMA_JSON` and provides `load_protocol_schema()` for automated conformance checks. |
+
+### Contract Tests (`tests/protocol_conformance.rs`)
+
+The test suite enforces machine-verified alignment between Rust types and the compiled XML spec (`protocol.json`):
+
+- `protocol_version_matches_schema` — verifies `PROTOCOL_VERSION` equals `"nodus.sync.v1"`.
+- `enums_match_protocol_json_one_to_one` — asserts every serialized Rust enum variant matches `protocol.json` verbatim.
+- `message_fields_match_protocol_json` — asserts every DTO struct serializes the exact field set specified in the schema.
+- `contract_paths_match_sync_endpoints` — checks `WELL_KNOWN_PATH` (`/.well-known/nodus-sync`) and `API_PREFIX` (`/federation/sync/v1`) routes.
+- `embedded_protocol_json_matches_sibling_nodus_docs_when_present` — detects drift whenever `docs/` and `server-sdk/` sit side-by-side.
+
+## Provider: `services/sync-provider` (`0.0.0.0:3010`)
+
+`nodus-sync-provider` exposes the authenticated HTTP, SSE, and WebSocket surface for peer instances:
+
+- **`auth.rs`:** Verifies draft-cavage HTTP Signatures with SSRF guards and rejects peers listed in `remote_block` or active `domain_pause`.
+- **`hub.rs` (`SyncHub`):** Topic-indexed live fan-out multiplexer maintaining `by_actor`, `by_entity`, and `instance_public` subscriber sets.
+  - Subscribes via Postgres `PgListener` on `nodus_sync_events` (`SYNC_NOTIFY_CHANNEL`) with a **1-second polling fallback** in case a notification drops.
+  - Serializes every non-interaction `DeltaEvent` **once** into an `Arc<str>` and sends with `try_send` over bounded queues (`SUBSCRIBER_CHANNEL_CAPACITY = 256`). A stalled peer receives a `HubMsg::Gap { missed_from_seq, missed_to_seq }` notice instead of blocking healthy peers.
+  - Globally coalesces high-churn `interactions` updates per `entity_uri` inside `DEFAULT_INTERACTIONS_COALESCE_MS` (`3_000 ms`) inside `dirty_interactions`, then serializes once and fans out.
+- **`routes.rs`:** Serves `/healthz`, `/readyz`, `/.well-known/nodus-sync` (with optional `Alt-Svc` header), `/leases`, `/leases/{lease_id}` (`GET`/`PATCH`/`DELETE`), `/delta`, `/stream` (SSE + WebSocket upgrade), `/snapshot`, `/reconcile/check`, `/reconcile/buckets`, `/reconcile/inventory`, and `/fetch`.
+
+### Route Coverage Test
+
+`services/sync-provider/src/routes.rs` includes **`router_mounts_all_protocol_json_endpoints`**, which boots the Axum router and asserts every endpoint declared in `protocol.json` is mounted with its expected HTTP method.
+
+```sh
+cargo test -p nodus-sync-provider --lib router_mounts_all_protocol_json_endpoints
+```
+
+<Aside type="note" title="Default Full-Sync Policy">
+  Providers default `full_sync_policy` to `"allowlist"` (configured via `NODUS_SYNC_FULL_POLICY` and `NODUS_SYNC_FULL_ALLOWLIST`). Only allowlisted peers receive `instance_public` snapshots; all other peers use watch-scoped leases or Level 1 reconciliation.
+</Aside>
+
+## Listener: `services/sync-listener` (gRPC `Control`)
+
+`nodus-sync-listener` manages one supervised async task per peer recorded in `sync_subscription` (optionally seeded at startup from `NODUS_SYNC_PEERS`). It also exposes a gRPC `Control` service accepting `TriggerRequest { work: "sync" | "reconcile" }` (empty string triggers sync).
+
+```mermaid
+sequenceDiagram
+  participant L as sync-listener
+  participant P as sync-provider
+  participant DB as Local Postgres
+
+  L->>P: GET /.well-known/nodus-sync
+  P-->>L: SyncManifest (floor, head, policy)
+  L->>P: POST /leases (or renew at 50% TTL)
+  P-->>L: Lease (id, scopes, expires_at)
+  L->>P: POST /snapshot or /delta
+  P-->>L: Initial state or missed events
+  L->>P: GET /stream (SSE or WS)
+  P-->>L: DeltaBatch + HeartbeatFrame
+  L->>DB: Batch upsert (50 events / 250ms)
+```
+
+### Supervisor Lifecycle (`peer.rs`)
+
+Each peer loop (`run_peer_loop`) handles both Level 1 and Level 2 peers cleanly:
+
+1. **Discovery:** Fetches `/.well-known/nodus-sync`. If `!manifest.supports_stream()`, runs Level 1 eventless dedup reconciliation (`reconcile/buckets` → `reconcile/inventory` → `fetch`) on `reconcile_interval`.
+2. **Lease management:** Creates or renews the peer lease at **50% of its TTL**, keeping `suppress_ap_push` synchronized with the remote provider.
+3. **Cold-start bootstrap:** When `last_applied_seq == 0` and `filter.mode == FilterMode::InstancePublic`, runs `POST /snapshot` to populate local state before switching to the live stream.
+4. **Delta catch-up & `410` recovery:** Calls `POST /delta` to bridge gaps from disconnection. If the provider responds with `410 cursor_expired`, falls back to Level 1 SHA-256 reconciliation (`256` buckets) to heal drift and reset the cursor safely.
+5. **Streaming & batched writes:** Parses SSE (`sse.rs`) or WebSocket frames through `GapTracker`, monitors heartbeat drift (`HEARTBEAT_DRIFT_GRACE = 30s`), and flushes verified local writes in batches of **`MAX_WRITE_BATCH = 50`** or every **`WRITE_FLUSH_INTERVAL = 250ms`**.
+6. **Backoff:** On transient errors or `Retry-After` responses, sleeps with exponential backoff capped from `2s` (`BACKOFF_BASE_SECS`) to `60s` (`BACKOFF_CAP_SECS`).
+
+Next: [3.2 Backfill Workers, Media Pipeline & Translation](../federation-media/).

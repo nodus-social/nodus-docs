@@ -1,0 +1,153 @@
+---
+title: "1.3 Mastodon & Misskey Compatibility and OpenAPI"
+description: How Elk, Phanpy, Tusky, and Ice Cubes talk to Nodus out of the box, how Misskey features map cleanly, and how nodus-docs aggregates OpenAPI 3.1 specs over gRPC.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Nodus does not ask users to abandon their favorite mobile or desktop clients on day one. Every Nodus instance speaks the Mastodon v1/v2 REST and streaming API as a first-class compatibility surface, maps Misskey concepts cleanly without leaking vendor schemas into PostgreSQL, and publishes live compile-time OpenAPI 3.1 specs through the opt-in `nodus-docs` aggregator.
+
+## Existing Mastodon Clients Work Out of the Box
+
+Clients such as **Elk**, **Phanpy**, **Tusky**, and **Ice Cubes** connect to a Nodus instance using standard dynamic app registration and OAuth 2.1 (`POST /api/v1/apps`, `GET /oauth/authorize`, `POST /oauth/token`). No custom patches or plugins are required:
+
+| Client Surface | Endpoint Family | Nodus Backing |
+| --- | --- | --- |
+| Auth & sessions | `/oauth/*`, `/api/v1/apps`, `/api/v1/auth/sessions` | Built-in OAuth 2.1 + optional custom OIDC (`0086_invites_and_oidc.sql`) |
+| Accounts & graphs | `/api/v1/accounts/*`, `/api/v1/follow_requests` | Unified `accounts` store + polite remote graph backfill |
+| Timelines & threads | `/api/v1/timelines/*`, `/api/v1/statuses/*`, `/api/v1/lists/*` | SQL-backed pages with `max_id` / `since_id` / `offset:` cursors |
+| Saved & DMs | `/api/v1/favourites`, `/api/v1/bookmarks`, `/api/v1/conversations` | Same relational tables powering `nodus-web` |
+| Discovery & search | `/api/v2/search`, `/api/v1/directory`, `/api/v1/tags/*`, `/api/v1/trends/*` | Indexed local + federated data |
+| Safety & prefs | `/api/v2/filters`, `/api/v1/mutes`, `/api/v1/blocks`, `/api/v1/domain_blocks`, `/api/v1/preferences`, `/api/v2/notifications/policy` | Write-site enforcement (`drop`, `filter`, `accept`) |
+| Live updates | `/api/v1/streaming`, `/api/v1/push/subscription` | Event-driven SSE + Web Push |
+| Staff surfaces | `/api/v1/admin/*`, `/api/v2/admin/*` | Capability-gated area & page endpoints |
+
+### Non-Breaking Nodus Response Extensions
+
+Mastodon clients ignore unknown JSON fields under standard serde/JSON decoding rules. Nodus takes advantage of this by returning additive fields inline rather than maintaining forked endpoints:
+
+- **Profile extensions**: `staff_role` on `verify_credentials`, avatar decoration overlays, custom role badges, online presence indicators, and `isCat` flags.
+- **Status extensions**: structured reaction summaries preserving remote custom emoji URLs, quote metadata, and natural media dimensions (`meta.original.width/height`, `meta.small.width/height`) plus `blurhash`.
+- **Pagination metadata**: standard RFC 8288 `Link` headers continue to work for every Mastodon client, while `x-nodus-backfill: pending` signals Nodus-aware clients that a remote follower/following graph walk is still running.
+- **Staff role without admin scope**: every account document carries Mastodon's public `role` (`Admin` / `Moderator`), and `verify_credentials` carries `staff_role`. Ordinary SPA grants (`read write follow`) can therefore tell whether to draw the Administration rail door without probing `admin:read`-only `/api/v2/admin/accounts`.
+
+<Aside type="tip" title="Additive Minor Version Guarantee">
+  Within any minor `CONTRACT_VERSION`, Nodus only adds `Option<T>` / `#[serde(default)]` fields and new capability flags. Existing Mastodon fields are never removed or renamed, and `min_contract` only rises on a major version.
+</Aside>
+
+## Clean Misskey Feature Mapping
+
+Misskey's wire protocol differs noticeably from Mastodon's (every endpoint is `POST /api/...` with the token in the JSON body field `"i"`, notes use `untilId` pagination, and reactions are single-per-account emoji keys). Nodus isolates those differences at the edge so the database and core API stay dialect-neutral:
+
+| Misskey Concept | How Nodus Maps It | Canonical Surface |
+| --- | --- | --- |
+| Emoji reactions (`:blobcat@.:`, `:name:`) | Normalized to canonical `:name@server:` at `crates/api/src/reactions.rs` | `PUT/DELETE/GET /api/v1/statuses/{id}/reaction(s)` |
+| `POST /api/users/{followers,following}` | Preferred during remote backfill (100 full records/page, `untilId`) with ActivityPub `OrderedCollection` fallback | `GET /api/v1/accounts/{id}/{followers,following}` |
+| `wss://{host}/streaming` public channels | Shared single outbound WS per host (`remote_stream.rs`) ingested into Postgres | `GET /api/v1/streaming` / live remote timeline views |
+| Rich actor metadata (`avatarDecorations`, `roles`, `isCat`) | Stored in protocol-neutral account columns and emitted additively | `Account` DTO & `nodus-protocol` |
+| MiAuth login | Handled in `crates/api/src/miauth.rs` alongside standard OAuth 2.1 | Token verification & session store |
+| Capability probing | Probed baseline matrix (`sdk/crates/nodus/src/baseline/decision.rs`) decides all 75 features across `[nodus, mastodon, misskey]` | `ActiveFeatures` bitset |
+
+### Probed Baseline Matrix (Mastodon vs. Misskey vs. Nodus)
+
+Because upstream Mastodon and Misskey do not expose `/api/v1/meta`, `nodus-protocol` ships a compile-time checked baseline matrix pinned by live probe tests:
+
+- **HTTP `404`** means **absent**.
+- **HTTP `401` / `403`** means **present but refused** (calling a `403` absent hides real UI from authorized staff!).
+- **HTTP `200` / `204` / `400` / `422`** means **present**.
+- **Nodus** never uses the probed fallback — it publishes its exact 75-name list unconditionally via `/api/v1/meta`.
+
+<Aside type="note" title="Known Gap: Misskey Staff Roles">
+  On Misskey, `/api/i` exposes `isAdmin` / `isModerator`. The current `nodus-web` role reader handles Nodus (`staff_role`) and Mastodon (`role`) and intentionally **fails closed** (draws no staff rail doors) for Misskey sessions until `/api/i` parsing is wired in.
+</Aside>
+
+## Compile-Time OpenAPI 3.1 & `nodus-docs` Aggregation
+
+Hand-written OpenAPI YAML always drifts from real code. Nodus avoids drift completely by generating each service's OpenAPI 3.1 specification **at compile time** inside `crates/api/build.rs`, directly from axum `.route(...)` registrations (`include!(concat!(env!("OUT_DIR"), "/openapi_routes.rs"))`).
+
+Every endpoint in the generated spec is tagged with its architectural layer (`nodus`, `streaming`, `mastodon`, `misskey`, or `activitypub`), so callers can fetch a filtered slice directly from any API container:
+
+```bash
+# Full live OpenAPI 3.1 spec for this API container
+curl -s https://nodus.example/api/openapi.json | jq '.info'
+
+# Only canonical Nodus endpoints
+curl -s 'https://nodus.example/api/openapi.json?layer=nodus' | jq '.paths | keys'
+```
+
+### Push-Based gRPC Aggregation (`nodus-docs`)
+
+In multi-role deployments, running Swagger UI and fleet inspection is an opt-in container (`services/docs`, binary `nodus-docs`) with **zero polling**:
+
+```mermaid
+flowchart LR
+  API1["nodus-api-1"] -->|"gRPC RegisterSpec"| Docs["nodus-docs (gRPC :3007)"]
+  API2["nodus-api-2"] -->|"gRPC RegisterSpec"| Docs
+  Media["nodus-media"] -->|"gRPC RegisterSpec"| Docs
+  Docs --> Archive["Historical Spec Archive"]
+  Docs --> UI["Swagger UI &amp; Drift API (HTTP :3006)"]
+```
+
+<Steps>
+  1. **Startup push:** Each backend service (`api`, `media`, etc.) embeds `BUILD_VERSION` (`CARGO_PKG_VERSION+NODUS_BUILD_SHA`) and calls `DocsRegistry::RegisterSpec` over internal gRPC (`:3007`).
+  2. **Lease renewal:** Running containers renew their registration lease periodically; crashed or scaled-down replicas expire automatically via `Registry::prune_expired()`.
+  3. **Fleet drift detection:** `Registry::drifted_services()` compares active `(service, version)` pairs across replicas. During a rolling upgrade or misconfiguration where `api1` and `api2` report different git SHAs, `nodus-docs` flags the service as drifted immediately.
+  4. **Historical archiving:** Pushed specs are archived by `(service, version)` on disk so operators can inspect previous API contracts alongside the live fleet.
+  5. **Opt-in footprint:** Operators who do not want public API documentation simply omit the `docs` service from Compose.
+</Steps>
+
+### Checking Your Fleet Spec
+
+| Endpoint | Port | Purpose |
+| --- | --- | --- |
+| `GET /api/openapi.json` | `nodus-api` (`:3000`) | Live compile-time spec for one API instance (`?layer=...`) |
+| `DocsRegistry` gRPC | `nodus-docs` (`:3007`) | `RegisterSpec` and `DeregisterInstance` internal RPCs |
+| HTTP UI & drift API | `nodus-docs` (`:3006`) | Interactive Swagger UI, grouped fleet versions, drift status, and archived specs |
+
+### Example `nodus-api` Spec Query by Layer
+
+The `layer` query parameter isolates one contract slice at a time when generating SDK bindings or verifying compatibility:
+
+```bash
+# Inspect Mastodon-compatible routes only
+curl -s 'https://nodus.example/api/openapi.json?layer=mastodon' | jq '.paths | length'
+
+# Inspect streaming endpoints only
+curl -s 'https://nodus.example/api/openapi.json?layer=streaming' | jq '.paths | keys'
+
+# Inspect Misskey compatibility endpoints only
+curl -s 'https://nodus.example/api/openapi.json?layer=misskey' | jq '.paths | keys'
+```
+
+## Contract Versioning & Coexistence Rules
+
+`CONTRACT_VERSION` in `nodus-shared` governs compatibility between independently deployed servers and browser bundles:
+
+| Situation | Server / Client Behaviour | User Impact |
+| --- | --- | --- |
+| New server, old client | Server emits additive fields; client ignores unknown keys (`serde` default) | Seamless — no reload required |
+| Old server, new client | Client reads `meta.contract` and `meta.features`, hiding unserved UI doors | Graceful feature degradation |
+| `min_contract` > client contract | Server returns HTTP `426 client_too_old` | `SdkError::ClientTooOld` degrades only Feed tab; timelines keep working |
+| New server capability unknown to SDK | Stored in `Capabilities::unknown`, never a parse failure | Older clients keep operating normally |
+
+## How Error Mapping Preserves Compatibility
+
+`nodus-protocol::unsupported::capability_error` enforces a strict rule separating **expected dialect limits** from **real server bugs**:
+
+- When a request receives `404` or `501` **and** the negotiated `Capabilities` bitset says that `Feature` is **not supported**, the SDK returns `Error::UnsupportedCapability { feature, verb }`. Clients treat that as permanent (never retry) and degrade quietly.
+- When a request receives `404` or `501` on a feature the server **claims to support**, the SDK preserves `Error::Status { status, message }` so broken deployments never masquerade as limited ones.
+- HTTP `401`, `403`, `429`, and `5xx` are **never** converted to `UnsupportedCapability`.
+
+## Compatibility Troubleshooting Matrix
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| Existing Mastodon client sees empty Feed or missing Nodus tab | Expected — Mastodon clients only query `/api/v1/*` compatibility endpoints | Users can open `nodus-web` for canonical Feed/Groups/Libraries features |
+| `nodus-web` hides admin door for an admin user on Mastodon | Token lacks role metadata or session is on Misskey (`/api/i` `isAdmin` not yet read) | Verify `role` on `verify_credentials`; Misskey intentionally fails closed |
+| `nodus-docs` flags `api` service as drifted | Rolling deploy left `api1` and `api2` on different `NODUS_BUILD_SHA` builds | Finish rolling restart so all replicas push matching `(service, version)` |
+| Client treats `/api/v1/meta` as having only 3 features | Reverse proxy routed `/api/v1/meta` to `nodus-feed` instead of `nodus-api` | Remove `/api/v1/meta` from the `@feed` matcher in Caddy |
+| Remote follower count shows `10` for a large Misskey user | First page caps synchronous backfill at `10` while background walk runs | Check `x-nodus-backfill: pending` header and display real server total |
+
+---
+
+**Next:** [2.1 SDK Architecture: Nodus-First & matrix-rust-sdk Inspired →](../nodus-sdk/)

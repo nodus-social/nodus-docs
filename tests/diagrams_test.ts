@@ -72,6 +72,23 @@ Deno.test("diagrams: all Mermaid blocks in src/content/docs compile cleanly", as
 
       const rendered = renderDiagram(["```mermaid", ...body, "```"]);
       assertEquals(rendered.ok, true, `failed to render SVG in ${file}`);
+      if (rendered.ok) {
+        for (const fsMatch of rendered.svg.matchAll(/font-size="(\d+)"/g)) {
+          const fs = Number(fsMatch[1]);
+          assertEquals(fs >= 13, true, `${file} font-size=${fs} < 13`);
+        }
+        const minWMatch = /min-width:(\d+)px/.exec(rendered.svg);
+        assertEquals(minWMatch !== null, true, `${file} missing min-width floor`);
+        if (minWMatch !== null) {
+          const minW = Number(minWMatch[1]);
+          const minRenderedFont = 13 * (minW / l.width);
+          assertEquals(
+            minRenderedFont >= 12,
+            true,
+            `${file} min rendered font=${minRenderedFont.toFixed(2)}px < 12px`,
+          );
+        }
+      }
     }
   }
 

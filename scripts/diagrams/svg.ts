@@ -12,6 +12,11 @@
 
 import type { Box, Caption, Figure, Layout, Stroke } from "./layout.ts";
 
+/** Minimum font sizes in SVG pixels (and responsive rendered floor). */
+export const BOX_FONT_PX = 14;
+export const CAPTION_FONT_PX = 13;
+export const MIN_RENDERED_FONT_PX = 12;
+
 /** Font stack the drawings assume; the advance table in `layout.ts` matches it. */
 const FONT = "ui-monospace,SFMono-Regular,Menlo,Consolas,monospace";
 
@@ -32,7 +37,7 @@ function figure(figure: Figure): string {
   let text = "";
   if (label !== "") {
     const lines = label.split("\n");
-    const lineHeight = 16;
+    const lineHeight = 18;
     const firstY = cy - ((lines.length - 1) * lineHeight) / 2;
     const spans = lines
       .map((line, i) =>
@@ -41,7 +46,9 @@ function figure(figure: Figure): string {
       )
       .join("");
     text = `\n<text x="${String(cx)}" y="${String(cy)}" text-anchor="middle" ` +
-      `font-family="${FONT}" font-size="12" fill="currentColor">${spans}</text>`;
+      `font-family="${FONT}" font-size="${
+        String(BOX_FONT_PX)
+      }" fill="currentColor">${spans}</text>`;
   }
 
   switch (shape) {
@@ -110,7 +117,9 @@ function stroke(stroke: Stroke): string {
 /** One caption, placed by its anchor. */
 function caption(caption: Caption): string {
   return `<text x="${String(caption.x)}" y="${String(caption.y)}" ` +
-    `text-anchor="${caption.anchor}" font-family="${FONT}" font-size="11" ` +
+    `text-anchor="${caption.anchor}" font-family="${FONT}" font-size="${
+      String(CAPTION_FONT_PX)
+    }" ` +
     `fill="currentColor">${escapeText(caption.text)}</text>`;
 }
 
@@ -121,9 +130,13 @@ export function renderSvg(layout: Layout): string {
     ...layout.strokes.map(stroke),
     ...layout.captions.map(caption),
   ].join("\n");
+  const minWidth = Math.ceil(layout.width * (MIN_RENDERED_FONT_PX / CAPTION_FONT_PX));
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${String(layout.width)} ` +
     `${String(layout.height)}" width="${String(layout.width)}" height="${String(layout.height)}" ` +
-    `role="img" class="my-2 block h-auto max-w-full">\n${body}\n</svg>`;
+    `style="width:100%;max-width:${String(layout.width)}px;min-width:${
+      String(minWidth)
+    }px;height:auto;" ` +
+    `role="img" class="my-2 block h-auto">\n${body}\n</svg>`;
 }
 
 /** Width reserved for a box, exported so a caller can reason about the canvas. */

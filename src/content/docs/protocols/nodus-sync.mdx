@@ -1,36 +1,151 @@
 ---
-title: Nodus Sync Protocol v1 (nodus.sync.v1)
-description: Interactive scoped federation extending ActivityPub with HTTP/3 streaming, serialize-once fan-out, SHA-256 reconciliation, and AP deduplication.
+title: "2.1 Overview, Discovery & HTTP/3 Transport"
+description: "Why Nodus Sync Protocol v1 layers on top of ActivityPub, how peers discover it, HTTP/3 QUIC transport with SSE and WebSocket fallback, conformance levels, and the provider/listener service split."
 ---
 
-**Nodus Sync Protocol v1 (`nodus.sync.v1`)** extends ActivityPub between consenting servers with two conformance levels:
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
-- **Level 1 (`dedup`):** Stateless, zero-event-log reconciliation. No lease required. Peers call `reconcile_check` (1-RTT version check) or two-phase SHA-256 `reconcile_buckets` → `reconcile_inventory` → `fetch_entities` so unchanged posts are never refetched.
-- **Level 2 (`stream`):** Adds leases, a 7-day `sync_event` log (`604800s`), coalesced `pull_delta`, cold-start `pull_snapshot`, and live HTTP/3-preferred **SSE** or **WebSocket upgrade**.
+**Nodus Sync Protocol v1 (`nodus.sync.v1`, NSP)** layers an interactive, scoped, versioned synchronization protocol directly on top of ActivityPub. It closes all five gaps outlined in [1.4 Where Push-Only ActivityPub Falls Short](../activitypub-limits/) without inventing a competing identity system or breaking non-NSP Fediverse peers.
 
 ```mermaid
-sequenceDiagram
-  participant L as SyncListener
-  participant P as SyncProvider
-  L->>P: GET /.well-known/nodus-sync
-  P-->>L: sync_manifest (dedup + stream, Alt-Svc h3)
-  L->>P: POST /federation/sync/v1/leases (suppress_ap_push=true)
-  P-->>L: 201 sync_lease (lease_id, cursor_seq)
-  L->>P: GET /federation/sync/v1/stream?lease_id=...
-  P-->>L: event: batch (prev_to_seq=10, to_seq=12)
-  L->>P: POST /federation/sync/v1/delta (after_seq=8, up_to_seq=10, coalesce=true)
-  P-->>L: 200 delta_response (or 410 cursor_expired)
+flowchart LR
+  AP["ActivityPub Identity"] --> DISC["/.well-known/nodus-sync"]
+  DISC --> L1["Level 1: dedup"]
+  DISC --> L2["Level 2: stream"]
+  L2 --> H3["HTTP/3 SSE or WS"]
 ```
 
-## Serialize-Once Fan-Out & Global Interactions Grouping
+## Five Core Design Principles
 
-Non-interaction events emit instantly (`batch_window_ms: 0` default): the provider serializes each event **once** into `Arc<str>` and multiplexes it via topic indices (`actor_uri`, `entity_uri`, `instance_public`). High-churn `interactions` updates share the exact same subscriber set per status, so the provider groups dirty counters globally inside `interactions_coalesce_ms` (`3000ms` default) before serializing once. Subscribers handle their own local Postgres write batching (`50` events / `250ms`).
+1. **Single identity space:** Canonical entity URIs stay ActivityPub HTTPS URIs (`https://a.example/users/alice`, `https://a.example/statuses/01j...`). NSP never mints parallel IDs.
+2. **Graceful fallback:** Peers without NSP continue using standard ActivityPub (`WebFinger`, `NodeInfo`, `inbox`, `outbox`) untouched.
+3. **Public-only by construction (`INV-SYNC-01`):** NSP never exposes `direct`, `private` (followers-only), `unlisted`, or `localOnly` statuses, private libraries, or private groups across any endpoint.
+4. **Scoped & multiplexed:** Subscribers request only the scopes and filters they need—from a few watched URIs to full `instance_public` sync—over one connection.
+5. **Dual-level conformance:** Servers can adopt stateless catch-up (`dedup`) alone without operating an event log, or add full live streaming (`stream`).
 
-## Four-Layer Skipped-Delta Recovery
+## Discovery
 
-1. **Inline `prev_to_seq` gap detection:** Buffer incoming live batches in a bounded ring and run bounded `POST /delta`.
-2. **Publisher lag notice (`event: gap`):** Slow peers get `pull_delta` or `reconcile` without stalling fast peers.
-3. **Heartbeat drift & `Last-Event-ID` reconnect:** Persistent `head_seq > last_applied_seq` beyond 30 s triggers delta catch-up.
-4. **7-day expiry (`410 cursor_expired`) & periodic dedup audit:** Runs `reconcile_buckets` → `reconcile_inventory` → `fetch_entities`, applies changes/tombstones, then resumes `delta` from `reconcile_seq`.
+NSP uses two unauthenticated discovery pointers so peers never probe blindly:
 
-See the machine-checked XML contracts: [Shared Types](../reference/shared-types/), [Dedup Contract](../reference/sync-dedup/), and [Stream Contract](../reference/sync-stream/).
+### 1. NodeInfo 2.0 Pointer
+
+`GET /nodeinfo/2.0` advertises `metadata.nodus.sync` pointing directly to the manifest URL:
+
+```json
+{
+  "metadata": {
+    "nodus": {
+      "sync": {
+        "protocol": "nodus.sync.v1",
+        "manifest": "https://a.example/.well-known/nodus-sync"
+      }
+    }
+  }
+}
+```
+
+### 2. Well-Known Manifest (`GET /.well-known/nodus-sync`)
+
+The manifest returns a `sync_manifest` JSON document (media type `application/vnd.nodus.sync.v1+json`, `application/json` accepted; version header `X-Nodus-Sync-Version: 1`) along with `Alt-Svc: h3=":443"; ma=86400` when HTTP/3 is active:
+
+```json
+{
+  "protocol": "nodus.sync.v1",
+  "conformance": ["dedup", "stream"],
+  "instance": "https://a.example",
+  "origin_host": "a.example",
+  "transports": {
+    "http3": true,
+    "http2": true,
+    "sse": true,
+    "websocket": true,
+    "rfc9220_ws_over_h3": false,
+    "alt_svc": "h3=\":443\"; ma=86400"
+  },
+  "scopes": [
+    "emojis", "profiles", "groups", "libraries", "statuses",
+    "deletes", "threads", "interactions", "graphs", "public_timeline"
+  ],
+  "policy": {
+    "full_sync_policy": "allowlist",
+    "event_retention_secs": 604800,
+    "interactions_coalesce_ms": 3000,
+    "default_batch_window_ms": 0,
+    "max_batch_window_ms": 30000,
+    "default_lease_ttl_secs": 86400,
+    "max_lease_ttl_secs": 604800,
+    "max_active_leases_per_peer": 8,
+    "max_active_streams_per_peer": 2
+  },
+  "endpoints": {
+    "leases": "/federation/sync/v1/leases",
+    "delta": "/federation/sync/v1/delta",
+    "stream": "/federation/sync/v1/stream",
+    "snapshot": "/federation/sync/v1/snapshot",
+    "reconcile_check": "/federation/sync/v1/reconcile/check",
+    "reconcile_buckets": "/federation/sync/v1/reconcile/buckets",
+    "reconcile_inventory": "/federation/sync/v1/reconcile/inventory",
+    "fetch": "/federation/sync/v1/fetch"
+  },
+  "log_floor_seq": 4000,
+  "log_head_seq": 10482
+}
+```
+
+<Aside type="note" title="Forward compatibility">
+  Within major version `1`, fields and scopes may be added compatibly; subscribers must ignore unknown fields and scopes. Breaking changes to envelopes, cursor semantics, or auth require bumping the major version to `/federation/sync/v2/...` (`nodus.sync.v2`).
+</Aside>
+
+## Request Authentication
+
+Every endpoint **except** `GET /.well-known/nodus-sync` requires an HTTP Signature from the subscriber's **instance actor** (e.g., `https://b.example/actor`). Both draft-cavage and RFC 9421 are recognized in the protocol:
+
+- **draft-cavage:** signs `(request-target)`, `host`, `date`, and `digest` (`SHA-256=<base64>`) on body-bearing requests.
+- **RFC 9421:** signs `@method`, `@authority`, `@request-target`, and `content-digest` (`sha-256=:<base64>:`).
+- **Clock skew & origin binding:** `date` must be within `±300s` (`401 clock_skew`), and the resolved actor `id` must share origin with `keyId`.
+- **Lease ownership:** requests referencing `lease_id` must be signed by the same `peer_domain` that created the lease.
+
+Because NSP authenticates every request itself, `/federation/sync/` bypasses the API's `NODUS_AUTHORIZED_FETCH` middleware cleanly.
+
+## HTTP/3 (QUIC) Primary Transport with Automatic Fallback
+
+NSP targets **HTTPS over HTTP/3 (QUIC)** as its primary transport while staying 100% compatible with standard reverse proxies and HTTP/2 or HTTP/1.1 fallbacks:
+
+| Transport Layer | Role | Advantages |
+| --- | --- | --- |
+| **HTTP/3 (QUIC)** *(primary)* | Negotiated via TLS 1.3 ALPN and `Alt-Svc: h3=":443"; ma=86400` | Eliminates TCP head-of-line blocking, 0-RTT/1-RTT reconnects, native multiplexing over one connection. |
+| **HTTP/2 & HTTP/1.1** *(automatic fallback)* | Standard TLS fallback behind Caddy or other proxies | Works universally even when UDP/443 is blocked on restrictive networks. |
+| **SSE (`text/event-stream`)** *(baseline stream)* | Default framing on `GET /federation/sync/v1/stream` | Simple unidirectional frames with native `Last-Event-ID` cursor resume. |
+| **WebSocket upgrade** *(optional extension)* | Enabled via `NODUS_SYNC_TRANSPORT=ws` (RFC 9220 H3, RFC 8441 H2, or HTTP/1.1 Upgrade) | Carries the same JSON frames plus bidirectional client control messages (`ack`, `pull_range`, `update_window`). |
+
+## Level 1 (`dedup`) vs. Level 2 (`stream`)
+
+<CardGrid>
+  <Card title="Level 1: dedup (Stateless)" icon="approve-check">
+    Zero event log. Zero leases. Peers coordinate strictly via version vectors (`reconcile/check`) and deterministic SHA-256 bucket digests (`reconcile/buckets` → `reconcile/inventory` → `fetch`). Ideal for lightweight servers or periodic audits.
+  </Card>
+  <Card title="Level 2: stream (Full)" icon="rocket">
+    Adds `sync_lease` lifecycle, a 7-day (`604800s`) `sync_event` log, coalesced `POST /delta`, cold-start `POST /snapshot`, instant serialize-once live SSE/WS fan-out, and `suppress_ap_push` ActivityPub deduplication.
+  </Card>
+</CardGrid>
+
+A Level 2 provider always implements Level 1 as well—because Level 1 is how a Level 2 subscriber recovers cleanly when a cursor expires past the 7-day log window (`410 cursor_expired`).
+
+## Dedicated `sync-provider` & `sync-listener` Service Split
+
+Rather than mixing long-lived streaming connections into the user-facing REST API, Nodus splits NSP into two independent role binaries sharing canonical DTOs and algorithms from `server-sdk/crates/sync-protocol`:
+
+| Role Service | Binary / Image | Default Bind / Control | Responsibilities |
+| --- | --- | --- | --- |
+| **Provider** *(publisher)* | `nodus-sync-provider` (`ghcr.io/nodus-social/nodus-backend-sync-provider`) | HTTP/SSE/WS `0.0.0.0:3010` (`NODUS_SYNC_PROVIDER_BIND`) | Serves `/.well-known/nodus-sync` & `/federation/sync/v1/*`, verifies peer signatures, enforces privacy/block/pause rules, runs topic-indexed `Arc<str>` fan-out and global 3s `interactions` coalescer driven by Postgres `LISTEN nodus_sync_events`. |
+| **Listener** *(subscriber)* | `nodus-sync-listener` (`ghcr.io/nodus-social/nodus-backend-sync-listener`) | gRPC `Control` (`NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`) | Reads `sync_subscription` (seeded from `NODUS_SYNC_PEERS`), discovers manifests, negotiates/renews leases, tails SSE or WS with `GapTracker`, batches local Postgres writes (`50` events), and runs periodic Level 1 dedup audits. |
+
+At the edge proxy (for example, Caddy), terminate HTTP/3 QUIC / HTTP/2 / HTTP/1.1 TLS, emit `Alt-Svc: h3=":443"; ma=86400`, and route `/.well-known/nodus-sync` and `/federation/sync/v1/*` directly to `nodus-sync-provider:3010`.
+
+<Aside type="tip" title="Up next">
+  Before introducing leases or live streaming, [2.2 Level 1: Eventless Dedup Catch-Up](../nodus-sync-dedup/) shows how two servers reconcile thousands of entities with zero redundant refetches and zero event log.
+</Aside>
+
+---
+
+**Next:** [2.2 Level 1: Eventless Dedup Catch-Up →](../nodus-sync-dedup/)

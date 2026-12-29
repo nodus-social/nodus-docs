@@ -1,0 +1,159 @@
+---
+title: 3.1 Reverse Proxy, HTTP/3 & Streaming
+description: Complete Caddy configuration with HTTP/3 QUIC, Alt-Svc headers, unbuffered SSE/WebSocket streaming, ActivityPub/NSP routing, and SSR fallback.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Caddy is the only publicly exposed component in a Nodus deployment. It terminates TLS (`443/tcp` HTTP/1.1 & HTTP/2, `443/udp` HTTP/3 QUIC), advertises `Alt-Svc: h3=":443"; ma=86400`, forwards verified client IPs to trusted backends, keeps long-lived SSE and WebSocket streams unbuffered, and falls back to `nodus-web-server` for HTML pages and static WASM assets.
+
+```mermaid
+flowchart TD
+  Clients["Browsers, Apps &amp; Peers"] -->|"HTTPS / HTTP/3 (:443)"| Caddy["Caddy Edge Proxy"]
+  Caddy -->|"/.well-known/nodus-sync, /federation/sync/v1/*"| SyncP["sync-provider :3010"]
+  Caddy -->|"/api/*, /oauth/*, /.well-known/*, /users/*"| Api["api :3000"]
+  Caddy -->|"/media/*"| Media["media :3003"]
+  Caddy -->|"HTML / SSR / static fallback"| Web["nodus-web-server :8080"]
+```
+
+## Complete Production Caddyfile
+
+Save this configuration to `/etc/nodus/Caddyfile` (or `/etc/caddy/Caddyfile` on bare metal). Replace `nodus.example` and the upstream hostnames (`api:3000`, `media:3003`, `sync-provider:3010`, `web:8080`) with your Compose service names or internal IPs.
+
+```text
+{
+  servers {
+    protocols h1 h2 h3
+  }
+}
+
+nodus.example {
+  encode zstd gzip
+
+  # Advertise HTTP/3 (QUIC) for browsers, mobile apps, and NSP v1 peers.
+  header Alt-Svc `h3=":443"; ma=86400`
+
+  # 1. Nodus Sync Protocol v1 discovery & streaming (unbuffered SSE / WebSocket).
+  handle /.well-known/nodus-sync {
+    reverse_proxy sync-provider:3010
+  }
+  handle /federation/sync/v1/* {
+    reverse_proxy sync-provider:3010 {
+      flush_interval -1
+      transport http {
+        read_timeout 0
+        write_timeout 0
+      }
+    }
+  }
+
+  # 2. Long-lived streaming endpoints — disable buffering so events arrive immediately.
+  handle /api/v1/streaming* {
+    reverse_proxy api:3000 {
+      flush_interval -1
+      transport http {
+        read_timeout 0
+        write_timeout 0
+      }
+    }
+  }
+  handle /api/v1/remote_timelines/* {
+    reverse_proxy api:3000 {
+      flush_interval -1
+      transport http {
+        read_timeout 0
+        write_timeout 0
+      }
+    }
+  }
+
+  # 3. Media blobs & immutable content-addressed variants.
+  handle /media/* {
+    reverse_proxy media:3003
+  }
+
+  # 4. Recommendation / browse feed surface (optional split service).
+  handle /api/v1/sync/* {
+    reverse_proxy feed:3000
+  }
+
+  # 5. Core API, OAuth 2.1, auth callbacks, and ActivityPub federation surfaces.
+  @backend {
+    path /api/* /oauth/* /auth/* /.well-known/* /actor /users/* /inbox /objects/* /statuses/* /nodeinfo/* /healthz /readyz
+  }
+  handle @backend {
+    reverse_proxy api:3000 {
+      # Preserve WebSocket upgrades and avoid buffering SSE/chunked responses.
+      flush_interval -1
+    }
+  }
+
+  # 6. Content-negotiated ActivityPub reads on profile/status URLs.
+  @activitypub {
+    header Accept *application/activity+json*
+    header Accept *application/ld+json*
+  }
+  handle @activitypub {
+    reverse_proxy api:3000
+  }
+
+  # 7. Default fallback: Leptos SSR shell, hydrated pages, and /srv/nodus static assets.
+  handle {
+    reverse_proxy web:8080
+  }
+}
+```
+
+<Aside type="caution" title="Why flush_interval -1 matters">
+  Without `flush_interval -1` and disabled read timeouts (`read_timeout 0`), reverse proxies buffer Server-Sent Events (SSE) until the buffer fills or cut idle connections after 60 seconds. That stalls `/api/v1/streaming`, `/api/v1/remote_timelines/*`, and `/federation/sync/v1/*` live streams.
+</Aside>
+
+## Client IP Forwarding & Trusted Proxies
+
+Caddy automatically sets `X-Forwarded-For` and `X-Forwarded-Proto` when proxying HTTP requests. Nodus ignores `X-Forwarded-For` by default so a directly exposed port cannot spoof client addresses.
+
+To let Nodus read real visitor IPs for rate limiting, session IP profiling, and `ip_block`:
+
+1. Set `NODUS_TRUSTED_PROXIES` on every `api` replica to the exact IP/CIDR of Caddy (for example, `10.0.1.2/32` in an LXC layout or your Docker `edge` bridge subnet).
+2. Add the SSR server's observed peer IP/CIDR to `NODUS_INTERNAL_SOURCES` if `nodus-web-server` calls `api` over the network instead of loopback (`127.0.0.1/32,::1/128`), so server-rendered page loads never consume a visitor's public rate-limit bucket.
+
+<Aside type="caution" title="Never add client subnets to NODUS_TRUSTED_PROXIES">
+  Any peer listed in `NODUS_TRUSTED_PROXIES` can assert arbitrary `X-Forwarded-For` values. Restrict it strictly to your reverse proxy host(s) or internal proxy subnet.
+</Aside>
+
+## Content-Negotiated ActivityPub vs. Browser SSR
+
+When a browser opens `https://nodus.example/@alice`, Caddy matches the fallback `handle` block and forwards the request to `nodus-web-server`, which returns SSR HTML with the embedded `#nodus-page` JSON island. When a remote ActivityPub server fetches the same URL with `Accept: application/activity+json`, the `@activitypub` matcher routes it to `nodus-api` (where `NODUS_AUTHORIZED_FETCH` is enforced when enabled).
+
+Notice `/.well-known/*` **must** route to `api` (and `/.well-known/nodus-sync` specifically to `sync-provider`) so WebFinger, NodeInfo, OAuth authorization server metadata, and NSP v1 discovery stay reachable even when `NODUS_AUTHORIZED_FETCH=true`.
+
+## Media Caching Headers
+
+`nodus-media` emits immutable cache headers for content-addressed variants (`media/{source}/{layer}/{variant}`):
+
+| Layer | `Cache-Control` Header | Origin Retention |
+| --- | --- | --- |
+| `preview` / `lossless` | `public, max-age=2592000, s-maxage=2592000, immutable` | Retained while referenced |
+| `compressed` | `public, max-age=259200, s-maxage=259200` | 72 hours (rebuilt on demand) |
+
+If you place a CDN in front of `/media/*`, honor origin `Cache-Control` headers and bypass edge buffering on `/api/v1/streaming*`, `/api/v1/remote_timelines/*`, and `/federation/sync/v1/*`.
+
+## Verifying HTTP/3 & Streaming Behavior
+
+After reloading Caddy (`caddy validate --config /etc/nodus/Caddyfile && caddy reload --config /etc/nodus/Caddyfile`), verify QUIC advertisement, readiness, and unbuffered streaming:
+
+```sh
+# Confirm Alt-Svc advertises HTTP/3
+curl -sI https://nodus.example/healthz | grep -i alt-svc
+
+# Confirm HTTP/3 works (requires curl built with HTTP/3)
+curl --http3 -sS https://nodus.example/readyz
+
+# Confirm NSP discovery document is routed to sync-provider
+curl -sS https://nodus.example/.well-known/nodus-sync | head -c 300
+
+# Confirm WebFinger stays accessible even with NODUS_AUTHORIZED_FETCH=true
+curl -sS "https://nodus.example/.well-known/webfinger?resource=acct:admin@nodus.example"
+```
+
+**Next:** [3.2 Environment Variable Reference →](../configuration/)

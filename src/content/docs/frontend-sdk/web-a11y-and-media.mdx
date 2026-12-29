@@ -1,0 +1,115 @@
+---
+title: "3.3 Media Framing, Sensitive Content & Keyboard Accessibility"
+description: Natural aspect-ratio framing, persistent wasm32 sensitive reveals, Tab focus rings, two-step uncensor focus handoff, Escape/outside-pointer dismissal, and nodus-ui guard tests.
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Great accessibility and zero-shift media handling reinforce each other: reserving exact natural proportions prevents visual disorientation when images load or uncensor, while predictable keyboard focus rules ensure non-pointer users can navigate sensitive media, overlays, and reaction pickers without getting trapped or dropped to `<body>`.
+
+## Natural Aspect-Ratio Framing
+
+Traditional timelines crop every photo into a rigid `16:9` box, chopping off vertical illustrations, comics, and portraits. `nodus-web` preserves each image's natural shape using dimensions parsed in `nodus-sdk` (`meta.original`, falling back to `meta.small`):
+
+- **Revealed media (`web/crates/ui/src/components/media/grid/tile.rs`):** renders with `class="mx-auto block h-auto max-h-[50rem] w-full object-contain"` and inline style `aspect-ratio: auto W / H; max-width: calc(50rem * W / H);`.
+- **Blurred sensitive media:** reserves the **exact same outer box** via `aspect-ratio: W / H; max-width: calc(50rem * W / H);`.
+- **Missing dimensions fallback:** `components/media/rules/mod.rs` falls back cleanly to `aspect-ratio: 16 / 9;` only when neither `meta.original` nor `meta.small` supplies positive dimensions.
+- **Zero-shift uncensoring:** because blurred and revealed states share identical width, height, and `max-h-[50rem]` constraints, clicking **Show** uncensors in place with **zero** layout shift and zero scroll jump.
+
+```mermaid
+flowchart LR
+  Meta["meta.original / meta.small (W x H)"] --> Ratio["Box: max-h 50rem, max-w calc(50rem * W / H)"]
+  Ratio --> Blurred["Sensitive: aspect-ratio W / H (blurred)"]
+  Ratio --> Revealed["Revealed: aspect-ratio auto W / H (object-contain)"]
+  Blurred -->|"uncensor (0px shift)"| Revealed
+```
+
+## Per-Image Sensitivity & Persistent Reveal (`nodus-ui::sensitive`)
+
+When a status card updates live (like, boost, reaction, poll vote) or a user opens a post's thread view, Leptos may remount `StatusBody` or `QuoteCard`. Storing reveal state only in a local component signal would annoyingly re-blur images the reader already uncovered.
+
+`web/crates/ui/src/sensitive.rs` solves this cleanly with strict SSR purity:
+
+- **On `wasm32` (and unit tests):** a bounded thread-local `HashSet<String>` (`MAX_REVEALED = 1024`) tracks revealed status IDs via `is_revealed(id)`, `reveal(id)`, and `hide(id)`. When the set hits capacity, it clears cleanly to stay memory-bounded.
+- **On SSR (`not(any(target_arch = "wasm32", test))`):** `is_revealed` always returns `false`, and `reveal`/`hide` are no-ops — guaranteeing **pure, stateless server rendering** with zero cross-request state leakage.
+- **Both `StatusBody` and `QuoteCard`** consult the same store, so revealing a post's sensitive media keeps it revealed across remounts and quote renders during the browser session.
+
+## Keyboard `Tab` Accessibility & Focus Flow
+
+Every interactive overlay and media control follows strict keyboard navigation invariants:
+
+1. **Inset `focus-visible` rings:** media tiles, overlay buttons, profile links, and inline links use **inset** `focus-visible` rings so outlines are never clipped by `overflow-hidden` rounded containers or card edges.
+2. **Non-interactive blurred tiles behind `SensitiveOverlay`:** while media is veiled, blurred tiles underneath are removed from the tab order (`tabindex="-1"` / non-interactive) so pressing `Tab` lands **directly on `SensitiveOverlay`** instead of diving blindly behind the veil.
+3. **Two-step uncensor with `request_animation_frame` focus handoff:**
+   <Steps>
+     1. Focus rests on the **`SensitiveOverlay`** button covering the blurred attachment.
+     2. Pressing `Enter` or `Space` uncensors the image (persisting the reveal in `nodus-ui::sensitive`).
+     3. Inside `request_animation_frame` (`components/media/grid/tile.rs` and `components/status/body/mod.rs`), focus transfers cleanly to the newly interactive revealed media control — never dropped to `document.body`.
+     4. Pressing `Enter` or `Space` a **second time** opens the lightbox/image viewer.
+   </Steps>
+4. **`Escape` & outside `pointerdown` picker dismissal:** reaction pickers, custom emoji pickers, and lightbox overlays dismiss on both `Escape` and any outside `pointerdown` event (`components/media/lightbox/mod.rs` and picker modules), returning focus sensibly without trapping keyboard users.
+5. **Pure decorative skeletons:** `StatusCardSkeletonList` and `AccountRowSkeletonList` carry `aria-hidden="true"` so assistive technologies ignore placeholder geometry while cold pages finish loading.
+
+## `SensitiveOverlay` Implementation Details
+
+Both `StatusBody` and `QuoteCard` share the exact same `SensitiveOverlay` component (`web/crates/ui/src/components/media/grid/overlay.rs`) so wording, focus styling, and click/keyboard semantics never drift between normal posts and quoted posts:
+
+- Uses a semantic `<button type="button">` spanning `absolute inset-0`.
+- Draws high-contrast inset rings on keyboard focus: `focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary focus-visible:ring-4 focus-visible:ring-inset focus-visible:ring-primary`.
+- Calls `event.prevent_default()` and `event.stop_propagation()` on `wasm32` so clicking the reveal button inside a clickable status card uncensors the attachment instead of accidentally navigating into the thread view.
+- Displays a compact neutral pill (`bg-base-300/90`) stating `"Sensitive content"` plus the attachment count sentence (for example `"Show 3 attachments"`), keeping the blurred BlurHash/preview visible behind it without washing the box in an opaque veil.
+
+## Keyboard Interaction Contract Summary
+
+| Control / Surface | Expected Keyboard Behaviour |
+| --- | --- |
+| Blurred sensitive attachment | `Tab` lands **only** on `SensitiveOverlay`; underlying blurred tile is non-interactive |
+| First `Enter` / `Space` on `SensitiveOverlay` | Uncensors in place (`0 px` shift), persists ID in `nodus-ui::sensitive`, moves focus via `request_animation_frame` |
+| Second `Enter` / `Space` on revealed media | Opens lightbox viewer |
+| Media tile / profile / overlay links | Displays crisp **inset** `focus-visible` ring (never clipped by `overflow-hidden`) |
+| Reaction picker / emoji picker / lightbox | Closes on `Escape` **or** outside `pointerdown` |
+| Skeleton placeholders | Marked `aria-hidden="true"` so screen readers skip loading shapes |
+| Filter bars on profiles & graphs | Never unmount during fetches, keeping keyboard focus intact |
+
+## Translation Preservation & Media Accessibility
+
+When a reader translates a post via `POST /public-api/translate`:
+
+- The proxy tokenizes HTML into text runs, leaving `<a>` mentions, hashtags, URLs, and inline custom emoji nodes untouched so screen-reader link semantics and keyboard tab order remain intact in the translated output.
+- Media alt text (`description`) stays attached verbatim to each `<img>` element across both original and translated views.
+
+## Theme & `nodus-ui` Guard Tests
+
+`nodus-web` builds on a pinned **daisyUI** theme (`vendor/daisyUI/`). To prevent accidental regressions to button styles, typography tokens, contrast/accessibility rules, media framing, or blurhash caching, run the `nodus-ui` guard suite on every UI change:
+
+```bash
+cargo test -p nodus-ui
+```
+
+And run the standard workspace verification checks before opening a pull request in `web/`:
+
+```bash
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --exclude nodus-web-client -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-web-client --target wasm32-unknown-unknown -- -D warnings
+```
+
+<Aside type="note" title="Known Pre-Existing Unrelated Test Failures">
+  When running broader `web/` test suites, do not mistake these three known pre-existing failures for regressions in your changes:
+
+  - `nodus-route`: `route::screens::settings::tests::appearance_gates_the_layout_editor_on_the_extension_surface`
+  - `nodus-web-server`: `document::tests::a_hydrated_card_carries_the_client_controls`
+  - `nodus-web-server`: `pages::painting::the_appearance_page_links_to_the_layout_editor_only_where_nodus_is_served`
+</Aside>
+
+## Summary of Book 5
+
+Across these nine chapters, you have traced the full client stack:
+
+- **Wire APIs:** `/api/v1/meta` (75 capabilities), SQL-filtered `limit=10` endpoints, additive Mastodon/Misskey compatibility, SSE streaming, and `nodus-docs` gRPC OpenAPI aggregation.
+- **`nodus-sdk`:** Nodus-first `nodus-protocol` core, thin optional compatibility adapters, `Sdk<I, D, P, C>` with the 33-method `InstanceApi`, `LinkedChunk` timelines, LRU caches, `VersionedPersistence<BrowserPersistence>`, offline `SendQueue`, `SyncService`, and `WeakSdk` sinks.
+- **`nodus-web`:** Core-first SSR with `#nodus-page` JSON islands, 0 ms warm prefetching with `NAV_SEQ` cancellation, zero passive loading banners, `Memo::new` mobile performance, natural aspect-ratio framing, persistent `wasm32` sensitivity reveals, and keyboard-first accessibility.
+
+---
+
+[← Back to Documentation Home](../../) | [Book 1: About Nodus →](../../overview/)

@@ -1,0 +1,137 @@
+---
+title: "2.2 Level 1: Eventless Dedup Catch-Up"
+description: "Stateless NSP v1 catch-up with zero redundant refetches: 1-RTT reconcile/check, 256-bucket SHA-256 digests, narrowed inventory diffs, and targeted batched fetch."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+**Level 1 (`dedup`)** proves that effective synchronization does not require an event log, a background lease, or a long-lived stream. Whenever a subscriber wants to refresh a cached profile, verify an open thread, audit a mirror, or recover from an expired cursor, it executes a stateless, deterministic diff that **never refetches unchanged posts**.
+
+```mermaid
+sequenceDiagram
+  participant S as SyncListener
+  participant P as SyncProvider
+  Note over S,P: Fast path — small known URI set (1 RTT)
+  S->>P: POST /reconcile/check (items: uri + version)
+  P-->>S: unchanged, changed, deleted, missing
+  Note over S,P: Bulk path — two-phase SHA-256 bucket diff
+  S->>P: POST /reconcile/buckets (scope, filter, bucket_count=256)
+  P-->>S: Sparse bucket_digest list (bucket, count, sha256)
+  Note over S: Skip every bucket where count and digest match
+  S->>P: POST /reconcile/inventory (mismatched bucket indices only)
+  P-->>S: Lightweight (entity_kind, entity_uri, version) entries
+  Note over S: Queue missing or newer URIs; tombstone absent local URIs
+  S->>P: POST /fetch (items: changed/missing refs only)
+  P-->>S: Hydrated public payloads or tombstoned stubs
+```
+
+Every endpoint under Level 1 is **stateless, idempotent, and read-only**, authenticated solely by the caller's instance-actor HTTP Signature. All four endpoints enforce `INV-SYNC-01` (public-only entities, `visibility = 'public'`, `deleted_at IS NULL`).
+
+## Fast Path: 1-RTT `POST /federation/sync/v1/reconcile/check`
+
+When a subscriber already holds a small list of URIs—such as the 10–40 posts currently displayed on an unfollowed profile, a feed slice, or an open conversation thread—computing bucket digests is unnecessary overhead. Instead, it sends a single signed `POST /federation/sync/v1/reconcile/check` containing its cached `(entity_kind, entity_uri, version)` tuples.
+
+In **one round-trip**, the provider classifies each item:
+
+- **Unchanged** (`remote.version == local.version` and live): counted and skipped—zero body bytes sent.
+- **Changed** (`remote.version > local.version`): returned with the newer version (and optionally its public payload when requested).
+- **Deleted / tombstoned:** the subscriber removes or tombstones its local copy so stale posts cannot linger or resurrect.
+- **Missing / unknown:** entity is not present in the publisher's public surface (e.g., private, quarantined, or purged).
+
+This single-RTT check is bounded by the manifest's `max_reconcile_check_items` policy cap.
+
+```json
+// POST /federation/sync/v1/reconcile/check (request)
+{
+  "items": [
+    { "entity_kind": "status", "entity_uri": "https://a.example/statuses/01j1", "version": 1 },
+    { "entity_kind": "status", "entity_uri": "https://a.example/statuses/01j2", "version": 3 }
+  ]
+}
+```
+
+## Bulk Path: Three-Phase SHA-256 Bucket Reconciliation
+
+When reconciling thousands of posts—after extended downtime, on a `410 cursor_expired` error from Level 2, or during a periodic 6-hour audit (`NODUS_SYNC_RECONCILE_INTERVAL_SECS=21600`)—sending every known URI in one JSON array does not scale. Instead, Level 1 narrows the diff in three deterministic phases.
+
+<Steps>
+1. **Compare coarse bucket digests (`POST /reconcile/buckets`)**
+
+   Both peers assign every eligible public entity in `(scope, filter)` to a deterministic bucket index using SHA-256 (`bucket_count` defaults to **`256`**, max **`4096`**). For each non-empty bucket, the provider sorts entries lexicographically by `entity_uri`, hashes `"{entity_uri}\t{version}\n"` lines with SHA-256, and returns a compact `bucket_digest` list:
+
+   ```json
+   {
+     "bucket": 42,
+     "count": 19,
+     "digest": "6f2c9a8d..."
+   }
+   ```
+
+   Because entries are sorted before hashing, Postgres scan order never affects equality. Any bucket whose `(count, digest)` matches the subscriber's local cache is **skipped completely**—if 253 of 256 buckets match, 99% of the dataset is eliminated in one small request.
+
+2. **Inspect inventory for mismatched buckets only (`POST /reconcile/inventory`)**
+
+   Only for the bucket indices whose `count` or `digest` differed, the subscriber requests compact `inventory_entry` records (**no post bodies, no HTML, no media arrays**):
+
+   ```json
+   {
+     "entity_kind": "status",
+     "entity_uri": "https://a.example/statuses/01jxyz...",
+     "version": 4
+   }
+   ```
+
+   The subscriber diffs the returned inventory against its local rows for those same bucket indices:
+   - `remote.version == local.version` → **skip (unchanged)**.
+   - `remote.version > local.version` or missing locally → **queue for Phase 3**.
+   - Local live row absent from the completed remote bucket inventory → **tombstone/delete locally** (cleanly catching unfollowed deletes and visibility revocations!).
+
+3. **Hydrate only changed or missing entities (`POST /fetch`)**
+
+   Finally, the subscriber sends chunked `POST /federation/sync/v1/fetch` requests (bounded by `max_fetch_items`) containing `fetch_item_ref` pairs (`entity_kind`, `entity_uri`) **solely** for the queued URIs. Each returned `fetch_entity` carries:
+
+   - `entity_kind`, `entity_uri`, `actor_uri`, `origin_host`, `version`,
+   - `tombstoned: bool` (`true` for deleted stubs with `payload: null`), and
+   - `payload` (canonical public JSON for live entities).
+
+   ```json
+   // POST /federation/sync/v1/fetch (request)
+   {
+     "items": [
+       { "entity_kind": "status", "entity_uri": "https://a.example/statuses/01jxyz" }
+     ]
+   }
+   ```
+</Steps>
+
+## Example: What Happens on a 10,000-Post Drift Audit?
+
+Suppose Peer B caches 10,000 public posts from Peer A. Over the past week, 3 posts were edited, 2 were deleted, and 5 new posts were published—9,990 posts are completely untouched.
+
+| Approach | HTTP Requests | Full Payloads Transferred | Unchanged Posts Refetched |
+| --- | --- | --- | --- |
+| Naive full re-crawl | 100+ paginated outbox GETs | 10,000 | **9,990** |
+| **NSP Level 1 (`dedup`)** | 1 `buckets` + 1 `inventory` (≤ 10 buckets) + 1 `fetch` | **10** (8 live + 2 tombstones) | **0** |
+
+## Contract Field Alignment
+
+<Aside type="note" title="Spec contract vs. earlier draft">
+  The machine-checked contract in [Dedup Contract (Level 1)](../reference/sync-dedup/) defines the canonical wire fields verified against `server-sdk/crates/sync-protocol`:
+  - `reconcile_buckets` accepts `scope`, `filter`, and optional `bucket_count` (default `256`, max `4096`), returning `bucket_digest { bucket, count, digest }`.
+  - `reconcile_inventory` accepts `scope`, `filter`, `bucket_count`, and `buckets: array<uint>`, returning `inventory_entry { entity_kind, entity_uri, version }`.
+  - `fetch_entities` accepts `items: array<fetch_item_ref>`, returning `fetch_entity` stubs with `tombstoned: bool`.
+  - The earlier design draft in `server-sdk/docs/nodus-sync-protocol-v1.md` also sketches time-windowed `bucket_id` strings (`"statuses:2026-12-28"`) and `reconcile_seq` handoff fields used when Level 1 runs underneath a Level 2 lease.
+</Aside>
+
+## Version-Monotonic Local Application
+
+Regardless of whether a payload arrives from `reconcile/check`, `fetch`, or Level 2 streaming, subscribers persist `(entity_kind, entity_uri) -> last_version` in `sync_remote_version`:
+
+- **Upsert:** ignore if `incoming.version <= local.version`.
+- **Tombstone / delete:** apply if `incoming.version >= local.version` and **retain** the tombstone version so a late older upsert arriving over ActivityPub or another transport can never resurrect the deleted post.
+
+Level 1 completely solves stale caches, lost deletes, and wasteful re-crawling—without running an event log. When peers also want **sub-second live updates**, **global interaction coalescing**, and **ActivityPub push suppression**, they layer **Level 2 (`stream`)** right on top.
+
+---
+
+**Next:** [2.3 Level 2: Streaming, Leases, Coalescing & Gap Recovery →](../nodus-sync-streaming/)

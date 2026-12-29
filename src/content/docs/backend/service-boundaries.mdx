@@ -1,0 +1,125 @@
+---
+title: 1.3 Service Boundaries, IPC & the Umbrella Binary
+description: Library-plus-thin-binary role pattern, monolith vs --ipc=grpc vs split mTLS mode, x-nodus-service-secret auth, nodus-propagator, and services/nodus.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Nodus is structured so that running everything in one process is effortless, while splitting roles onto separate hosts or containers is a **deployment choice rather than a rewrite**. That flexibility comes from three conventions: the library-plus-thin-binary pattern, uniform service-trait IPC boundaries, and the `services/nodus` umbrella binary.
+
+## Library-Plus-Thin-Binary Pattern
+
+Every deployed role pairs a **library crate** (implementing `run()` and `plan()`) with a tiny binary wrapper under `nodus-backend/services/`. Shared bootstrap concerns — structured logging, config parsing, Postgres pool preparation, optional telemetry/gRPC `Control` listeners, and graceful `SIGTERM` shutdown — live once in `crates/runtime`.
+
+```rust
+// Conceptually identical across api, media, feed, scan, prune, calc,
+// docs, propagator, sync-provider, and sync-listener:
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    nodus_server_prune::run().await
+}
+```
+
+Because `services/nodus` calls the exact same `run()` and `plan()` functions as the standalone binaries, the umbrella entrypoint and the containerised role units can never drift apart.
+
+## Published Role Images & Default Ports
+
+Nodus publishes **10 role images** from `nodus-backend`, plus the umbrella `nodus` binary:
+
+| Role | Binary / Library | Default Bind / Listener | Responsibility |
+| --- | --- | --- | --- |
+| `api` | `nodus-api` | `NODUS_BIND` (`0.0.0.0:3000`) | Mastodon API, ActivityPub inbox/outbox, auth/OIDC pages |
+| `media` | `nodus-media` (`media-worker`) | `NODUS_BIND` (`0.0.0.0:3000`, `aio`: `:3003`) | Media uploads, `ffmpeg`/`ffprobe` variants, BlurHash, blob serving |
+| `feed` | `nodus-feed` | `NODUS_BIND` (`0.0.0.0:3000`) | Client recommendation, browse, and sync surface |
+| `scan` | `nodus-scan` | Control socket / bind | Scanner sweeps for uploaded content and moderation checks |
+| `prune` | `nodus-prune` | Control socket / bind | Hourly media, tombstone, link-preview, remote-status & NSP compaction |
+| `calc` | `nodus-calc` | Control socket / bind | Background recommendation crawling, recompute, and retention |
+| `docs` | `nodus-docs` | HTTP `:3006`, gRPC `:3007` | Push-based gRPC OpenAPI aggregator and Swagger UI |
+| `propagator` | `nodus-propagator` | HTTP `:3008`, gRPC `:3009` | Micro-batched SSE update propagator over internal gRPC |
+| `sync-provider` | `nodus-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) provider (HTTP/SSE/WS) |
+| `sync-listener` | `nodus-sync-listener` | Control socket / bind | NSP v1 subscriber worker with gRPC `Control` |
+
+## Runtime Modes & IPC Transport
+
+Domain services (`accounts`, `statuses`, `timelines`, `federation`, `media`, `search`, `notifications`, and `store`) define their boundaries via Rust traits paired with protobuf contracts in `crates/proto`. All services run as async tasks inside a **single Tokio runtime** — never one runtime per service, which would fragment thread pools and introduce shutdown races.
+
+| Mode | Process Topology | Service Transport | Typical Use |
+| --- | --- | --- | --- |
+| `monolith` | One process, all services | In-process trait adapters | Default single-node deployments |
+| `monolith --ipc=grpc` | One process, service tasks | gRPC over Unix domain sockets | CI boundary verification and reproducing split-mode bugs |
+| `split` | Separate role containers/pods | gRPC over TCP with **mTLS** | Horizontal production scaling |
+| `embedded` | `api` + selected subset | In-process trait adapters | Lightweight or custom embeddings |
+
+```mermaid
+flowchart LR
+  API["API Gateway / Handlers"]
+  TRAIT["Generated Service Trait"]
+  LOCAL["In-Process Adapter (--ipc=local)"]
+  UDS["gRPC Unix Socket (--ipc=grpc)"]
+  MTLS["gRPC TCP + mTLS (split)"]
+  STORE["Service Impl + PgPool (store)"]
+
+  API --> TRAIT
+  TRAIT --> LOCAL
+  TRAIT --> UDS
+  TRAIT --> MTLS
+  LOCAL --> STORE
+  UDS --> STORE
+  MTLS --> STORE
+```
+
+`nodus-auth` is the deliberate exception to pure data services: it renders SSR login/consent pages and may run under a separate security policy, though it can also be mounted inside the monolith behind the `auth` feature using the same handlers and storage trait.
+
+## Internal Auth: `x-nodus-service-secret`
+
+Every RPC crossing a process boundary (`--ipc=grpc` or `split` mode) carries the `x-nodus-service-secret` metadata header:
+
+- Clients attach it via `nodus_service_sdk::SharedSecret::attach` (feature `grpc`: `ClientSecret`).
+- Server interceptors validate it via `SharedSecret::verify` (`grpc::verify`) **before** the request reaches the service trait.
+- A missing, empty, or mismatched secret fails immediately as an authentication error — never falling back to anonymous execution.
+- In split mode, **each service receives its own secret** so compromising one role does not grant lateral access to every other role.
+- mTLS hardens the transport in split mode, but does **not** replace the per-service secret.
+- `/healthz` and `/readyz` stay on an unauthenticated listener with no service methods.
+
+<Aside type="note" title="CLI Flag Status">
+  `--ipc=grpc` and `--ipc=local` are the target boundary modes defined in `nodus-backend/docs/11-service-boundaries.md`, not yet wired in the `services/nodus` CLI dispatcher. Today, inter-service gRPC uses explicit URLs (`NODUS_DOCS_GRPC_URL`, `NODUS_PROPAGATOR_GRPC_URL`, `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`), while keeping `PgPool` strictly inside `crates/store`.
+</Aside>
+
+## `nodus-propagator`: Micro-Batched Push Bus
+
+`services/propagator` receives domain updates over internal gRPC (`nodus.events.EventPropagator`, default `:3009`), coalesces rapid duplicates keyed by `(topic, kind, entity_id)` inside `NODUS_PROPAGATOR_BATCH_MS` (default `150ms`), and fans out batched SSE frames on HTTP `:3008`.
+
+Topics follow predictable naming:
+
+- `status:<id>` (reaction, boost, favourite, and reply counter updates)
+- `account:<id>:followers` and `account:<id>:following`
+- `user:<id>`
+
+By keeping coalescing in `propagator` rather than inside every `api` replica, bursty interactions (such as a post receiving dozens of reactions per second) collapse into a single wire batch per topic window.
+
+## The `nodus` Umbrella Binary (`services/nodus`)
+
+Operators who prefer one binary instead of ten separate executables can invoke `nodus <role> [--dry-run]`:
+
+```sh
+# Print what a role would invoke and where it would bind, then exit 0
+nodus sync-provider --dry-run
+nodus prune --dry-run
+
+# Or set the environment variable equivalent
+NODUS_ROLE_DRY_RUN=1 nodus aio
+
+# Start the combined listener role (api + media-worker + docs + propagator)
+nodus aio
+```
+
+In `aio` mode, the umbrella binary starts the **listener** roles in one process:
+
+- `api` on `NODUS_BIND`
+- `media-worker` on `NODUS_MEDIA_BIND` (default `0.0.0.0:3003`)
+- `docs` on `NODUS_DOCS_BIND` (default `0.0.0.0:3006`, opt out with `NODUS_AIO_DISABLE_DOCS=1`)
+- `propagator` on `NODUS_PROPAGATOR_BIND` (default `0.0.0.0:3008`, opt out with `NODUS_AIO_DISABLE_PROPAGATOR=1`)
+
+Long-running worker loops (`scan`, `prune`, `calc`, and `sync-listener`) remain separate roles so they can be scheduled, paused, and restarted independently of user-facing HTTP traffic.
+
+Next: [2.1 The SQL Seam, ULIDs & Materialized Timelines](../storage/).

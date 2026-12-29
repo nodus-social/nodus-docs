@@ -1,0 +1,108 @@
+---
+title: "2.4 Full Instance Sync & ActivityPub Deduplication"
+description: "Cooperating Nodus-to-Nodus instance_public sync, allowlist policy, public-only filtering, origin_only anti-loop rules, snapshot cursor handoff, and dual-layer ActivityPub deduplication."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Once two consenting Nodus instances speak Level 2 (`stream`), they can run complete, resumable, real-time public synchronization over the **exact same endpoints**—no separate replication daemon or database dump required. At the same time, both servers coordinate carefully so overlapping ActivityPub follow relationships never produce duplicate posts, spurious edit histories, or double fan-out.
+
+## Cooperating Nodus-to-Nodus `instance_public` Sync
+
+Full-instance synchronization is governed by three strict safety invariants built directly into `nodus-sync-provider`, `server-sdk/crates/sync-protocol`, and `nodus-backend/crates/store`:
+
+### 1. Default Allowlist Policy (`INV-SYNC-02`)
+
+Manifest `policy.full_sync_policy` controls who may open a lease with `filter.mode = "instance_public"` or request the `public_timeline` scope:
+
+| Policy Value | Behavior | Env Var Setting |
+| --- | --- | --- |
+| **`allowlist`** *(default)* | Only peer domains explicitly approved by the operator may request `instance_public`. Unknown peers still get scoped `watch` leases. | `NODUS_SYNC_FULL_POLICY=allowlist` + `NODUS_SYNC_FULL_ALLOWLIST=b.example,c.example` |
+| **`open`** | Any verified, non-blocked Nodus peer may full-sync `origin_only: true` public data. | `NODUS_SYNC_FULL_POLICY=open` |
+| **`disabled`** | All `instance_public` leases are rejected (`403 policy_denied`); only explicit `watch` filters are permitted. | `NODUS_SYNC_FULL_POLICY=disabled` |
+
+### 2. Strict Public-Only Filtering (`INV-SYNC-01`)
+
+Across every endpoint—`sync_event` emission (`crates/api/src/sync_emit.rs`), `POST /snapshot`, `POST /delta`, `GET /stream`, `POST /reconcile/*`, and `POST /fetch`—`crates/store/src/sync.rs` enforces:
+
+- `visibility = 'public'` (never `unlisted`, `private`, `direct`, or `localOnly`),
+- `deleted_at IS NULL` on live reads (emitting tombstones only on delete/revoke paths),
+- public groups and public libraries only, and
+- full honor of `instance_block`, `domain_pause`, and suspended-actor rules.
+
+Revoking or suspending a peer immediately kills its leases (`403 peer_suspended` / `event: lease_revoked`). Pausing a peer returns `503 peer_paused` with `Retry-After`.
+
+### 3. `origin_only: true` Anti-Loop Rule (`INV-SYNC-02`)
+
+In a peering mesh where `A ↔ B ↔ C`, unrestricted re-exporting would bounce `C`'s posts through `B` back to `A` in an amplification loop.
+
+- `origin_only: true` is the **mandatory default** for `instance_public` leases: Instance A exports **only** entities whose `origin_host == a.example`.
+- Even if an operator explicitly permits a relay-style mirror (`origin_only: false`), every `DeltaEvent` carries `origin_host`; receivers ignore events where `origin_host == self.domain` and deduplicate by `(entity_kind, entity_uri, version)`.
+- **Media bytes stay lazy:** full sync replicates media *metadata* (`url`, `preview_url`, `blurhash`, `width`, `height`, `sensitive`, `description`) rather than blasting raw blobs over the delta log.
+
+<Aside type="note" title="Invariant ID note">
+  In Nodus's verified registry ([Invariant Verification Matrix](../reference/invariants/)), **`INV-SYNC-01`** covers public-only filtering, **`INV-SYNC-02`** covers **both** the `origin_only: true` anti-loop default and the `full_sync_policy: "allowlist"` check, and **`INV-SYNC-03`** covers monotonic `log_floor_seq` compaction.
+</Aside>
+
+## Cold-Start `/snapshot` Bootstrap & Cursor Handoff
+
+When a peer has **zero cached local state** for a new `instance_public` lease, it uses `POST /federation/sync/v1/snapshot` instead of Level 1 diffing. (Expired cursors and periodic audits always use [Level 1 `dedup`](../nodus-sync-dedup/) so unchanged posts are never refetched.)
+
+```mermaid
+sequenceDiagram
+  participant L as SyncListener
+  participant P as SyncProvider
+  L->>P: POST /leases (mode=instance_public, origin_only=true)
+  P-->>L: 201 sync_lease (lease_id)
+  L->>P: POST /snapshot (scope=emojis, snapshot_seq=null)
+  P-->>L: page 1 + anchor snapshot_seq=10510
+  Note over L: Echo snapshot_seq=10510 across all remaining scopes
+  L->>P: POST /snapshot (profiles, groups, statuses, ..., snapshot_seq=10510)
+  P-->>L: remaining paginated baseline items
+  L->>P: POST /delta (after_seq=10510, coalesce=true)
+  P-->>L: mutations committed during bootstrap
+  L->>P: GET /stream?lease_id=...&after_seq=last_seq
+  P-->>L: event: ready (atomic switch to live tailing)
+```
+
+<Steps>
+1. **Discover & negotiate:** fetch `/.well-known/nodus-sync`, verify `full_sync_policy != "disabled"`, and open an `instance_public` lease with `origin_only: true`.
+2. **Capture `snapshot_seq` on page 1:** pass `snapshot_seq: null`. The provider chooses the current `log_head_seq` (e.g., `10510`) and returns it.
+3. **Paginate in dependency order**, echoing that exact `snapshot_seq` on every page:
+   `emojis` → `profiles` → `groups` → `libraries` → `statuses` → `threads` → `interactions` → `graphs`.
+4. **Close the bootstrap gap:** run `POST /delta { lease_id, after_seq: snapshot_seq }` until `has_more == false` so every mutation that committed while the snapshot ran is applied in order.
+5. **Switch to live tailing:** open `GET /federation/sync/v1/stream?lease_id=...&after_seq=<last_applied_seq>`, renew at 50% TTL, and schedule periodic Level 1 `reconcile/buckets` audits.
+</Steps>
+
+## Dual-Layer ActivityPub ↔ NSP Deduplication
+
+Because two Nodus instances frequently share *both* regular user follows (ActivityPub) *and* an active NSP v1 lease, sending every public post twice would waste bandwidth, duplicate edit histories, and race deletes against creates. Nodus eliminates overlap with **two complementary layers**:
+
+### Layer 1: Publisher-Side Outbound Suppression (`suppress_ap_push`)
+
+When a subscriber negotiates a lease with `suppress_ap_push: true` (default `true` via `NODUS_SYNC_SUPPRESS_AP_PUSH=true` when `statuses` and `deletes` are granted), `crates/store/src/delivery.rs::drop_suppressed_ap_inboxes` skips queueing redundant outbound ActivityPub pushes to `peer_domain` **strictly** for public content activities covered by that active lease's granted scopes and filter:
+
+| Activity Type | Visibility / Scope | Delivery Behavior While Lease Active |
+| --- | --- | --- |
+| `Create(Note/Question)`, `Update(Note/Question)` | `public` (`statuses`) | **Suppressed on AP** (delivered over NSP v1) |
+| `Update(Person)` | `public` (`profiles`) | **Suppressed on AP** (delivered over NSP v1) |
+| `Delete` | `public` (`deletes`) | **Suppressed on AP** (delivered over NSP v1) |
+| `Like`, `EmojiReact`, `Announce` | `public` (`interactions` / `graphs`) | Suppressed when covered by active scope |
+| `Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo` | Control activities | **Always ActivityPub (`INV-AP-02`)** |
+| `Create` / `Update` / `Delete` | `unlisted`, `private`, `direct` | **Always ActivityPub (`INV-AP-02`)** |
+
+The instant a lease expires or is revoked via `DELETE /leases/{lease_id}`, `drop_suppressed_ap_inboxes` stops matching that host and standard outbound ActivityPub delivery resumes automatically—zero manual intervention required.
+
+### Layer 2: Cross-Transport `_nodus_sync_version` & Stale-Overwrite Guard
+
+Suppression alone does not cover transition windows, relay topologies, or peers configured with `suppress_ap_push: false`. For complete idempotency whenever both transports overlap:
+
+- Outbound public ActivityPub objects (`Note`, `Question`, `Person`) carry **`"_nodus_sync_version": <u64>`** stamped by `crates/api/src/activitypub.rs` and `crates/api/src/outbox.rs`.
+- On inbound ActivityPub `Create` / `Update` handling, Nodus reads `_nodus_sync_version` and compares it against the stored version in `sync_remote_version`. Any delivery with `incoming_version <= local_version` is ignored—guaranteeing an older delayed AP copy cannot overwrite a newer NSP edit or resurrect a tombstoned post.
+- If an ActivityPub delivery arrives *before* the richer NSP event, NSP enriches the **same canonical row** in place (adding roles, avatar decorations, per-attachment sensitivity, blurhashes, and source text) without duplicating the post or re-fanning out timeline notifications.
+
+Chapter 2 completes Nodus's native sync architecture. Of course, most of the Fediverse still runs Mastodon, Pleroma, Akkoma, Misskey, Sharkey, or Firefish without NSP v1 today—so **Chapter 3** explains how Nodus bridges those peers gracefully using the same Postgres store and polite host budgets.
+
+---
+
+**Next:** [3.1 Misskey Native Hybrid & Live Remote Timelines →](../compat-misskey/)

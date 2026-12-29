@@ -1,0 +1,102 @@
+---
+title: "1.4 Where Push-Only ActivityPub Falls Short"
+description: "The five structural limitations of push-only ActivityPub that motivate Nodus Sync Protocol v1 (nodus.sync.v1)."
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+
+ActivityPub excels at one specific job: delivering a *new* activity to servers that *already have a follow relationship* with its author. When you step outside that happy path—opening an unfollowed remote profile, browsing a live remote timeline, catching up after downtime, or keeping two cooperating servers in sync—push-only delivery breaks down in predictable, structural ways.
+
+These five pain points are not implementation bugs in Mastodon or Misskey. They are consequences of ActivityPub having no cursor, no subscription scope, no version vector, and no interactive reconciliation contract.
+
+<CardGrid>
+  <Card title="1. Empty & stale unfollowed profiles" icon="warning">
+    A server receives zero pushes for accounts nobody locally follows. Opening `@alice@remote.example` shows an empty timeline, missing counts, and stripped vendor metadata until you scrape pages on demand.
+  </Card>
+  <Card title="2. Lost updates & deletes on unfollowed posts" icon="error">
+    If a cached post from an unfollowed author is edited, narrowed to followers-only, or deleted, the remote server never knows you hold a copy. Stale text and deleted posts linger indefinitely.
+  </Card>
+  <Card title="3. Silent drops with no catch-up cursor" icon="close">
+    ActivityPub has no monotonic sequence number. When a server restarts, hits a firewall blip, or exhausts its retry budget, missed activities vanish silently with no way to ask "what happened since X?"
+  </Card>
+  <Card title="4. High-churn interaction fan-out" icon="rocket">
+    A viral post triggers thousands of individual `Like`, `EmojiReact`, `Announce`, and `Undo` inbox POSTs—each individually signed, verified, parsed, and written, multiplying CPU and network load with every follower host.
+  </Card>
+  <Card title="5. No interactive scope subscriptions" icon="puzzle">
+    You cannot tell a peer "stream public edits and deletes for these three threads right now" or "sync your origin public timeline over one multiplexed connection." Push-only AP offers all-or-nothing follows.
+  </Card>
+</CardGrid>
+
+## Looking Closer at Each Failure Mode
+
+### 1. Empty & Stale Unfollowed Profiles
+
+In a modern federated client, users click mentions, browse federated timelines, inspect search results, and open profiles of authors they do not follow yet. On pure ActivityPub:
+
+- You have **no prior `Create` history** in your database for that author.
+- Fetching the actor document omits or fragments rich profile fields that users expect (roles, avatar decorations, `isCat`, online status, blurhashes, per-attachment sensitivity, and collection visibility flags).
+- Fetching an `OrderedCollection` outbox gives you a snapshot frozen at request time—zero mechanism keeps it fresh without re-polling every page repeatedly.
+
+### 2. Lost Updates & Deletes on Unfollowed Posts
+
+This is the sharpest safety and moderation gap in push-only federation. Suppose Alice boosts a public post by Bob (on `b.example`), or a local user opens a thread quoting Bob, or your server displays a remote live timeline. Your Postgres database now caches Bob's post—even though nobody on your server follows Bob.
+
+When Bob later:
+
+- edits a typo or adds a missing content warning,
+- changes visibility from `public` to `private` (followers-only), or
+- deletes the post (or an admin suspends Bob's account),
+
+`b.example` only sends `Update` / `Delete` to Bob's **followers' inboxes**. Your server is never notified. Without active reconciliation or a scoped sync protocol, your server serves stale, narrowed, or deleted content to readers indefinitely.
+
+### 3. Silent Drops Without Catch-Up
+
+ActivityPub deliveries carry no sequence number, no causal predecessor pointer (`prev_to_seq`), and no retained replay window. Consider what happens after a 4-hour maintenance outage:
+
+- A peer whose retry budget expired (or whose `domain_pause` elapsed) simply stopped trying.
+- Even when delivery *is* healthy again, neither server can compare a cheap digest to detect what drifted.
+- Comparing state means blindly re-fetching full JSON-LD objects over dozens or hundreds of individual HTTP requests—wasting bandwidth mostly on posts that never changed.
+
+### 4. High-Churn Interaction Fan-Out
+
+When a single post goes viral across 200 follower instances, every reaction generates a separate signed ActivityPub POST:
+
+- Every sender constructs, signs (RSA-2048), and queues 200 HTTP requests.
+- Every receiver hashes the body, checks `Digest`, verifies the RSA signature, parses JSON-LD, checks idempotency, and updates Postgres counters.
+- Because the subscriber set for a given status is identical across peers, sending 50 individual `Like` pushes over 3 seconds wastes nearly two orders of magnitude of work compared to emitting **one globally coalesced interaction update**.
+
+### 5. No Interactive Scope Subscriptions
+
+Standard ActivityPub only knows one subscription primitive: **a social `Follow`**. You cannot express operational subscriptions such as:
+
+- *"Watch these 4 thread URIs for edits, replies, and deletes while someone is reading them."*
+- *"Keep these 12 unfollowed profiles fresh without polluting a user's home timeline."*
+- *"Sync all public origin-authored entities between our two cooperating Nodus instances starting from a consistent snapshot."*
+- *"If we already have a live sync lease, stop pushing redundant public `Create`/`Update`/`Delete` copies over ActivityPub."*
+
+## Why Patching ActivityPub Alone Isn't Enough
+
+Before introducing a new protocol, Nodus implemented aggressive compatibility workarounds—and still runs them today for Mastodon and Misskey peers (documented in [Chapter 3](../compat-misskey/)). Those bridges prove how far you can push existing APIs, **and** reveal their ceiling:
+
+| Problem | Best-Effort AP / Vendor Bridge | Remaining Limitation |
+| --- | --- | --- |
+| Unfollowed profiles | Misskey `POST /api/users/show` + `OrderedCollection` walk | Vendor-specific; rate-limited; polling-based. |
+| Missing deletes | Outbox-window diffing + thread `404`/`410` probes | Only catches deletions when a user happens to re-open the profile or thread. |
+| Downtime catch-up | Re-walk recent outbox pages | Refetches unchanged posts; no monotonic cursor or digest check. |
+| Viral interactions | Accept individual `Like` / `EmojiReact` / `Announce` | No cross-peer global coalescing; full signature overhead per event. |
+| Full instance sync | Not practical over AP alone | No snapshot anchor, no anti-loop `origin_only` contract, no AP push dedup. |
+
+<Aside type="tip" title="Setting the stage for Chapter 2">
+  Nodus did **not** discard ActivityPub. It kept ActivityPub's identity space, HTTP Signatures, privacy boundaries, and control activities intact—and layered **Nodus Sync Protocol v1 (`nodus.sync.v1`)** directly on top to close all five gaps cleanly.
+</Aside>
+
+In **Chapter 2**, you will see how `nodus.sync.v1` tackles each problem step by step:
+
+1. **[2.1 Overview, Discovery & HTTP/3 Transport](../nodus-sync/)** — discovering capabilities and separating stateless Level 1 (`dedup`) from stateful Level 2 (`stream`).
+2. **[2.2 Level 1: Eventless Dedup Catch-Up](../nodus-sync-dedup/)** — solving stale profiles, lost deletes, and blind refetches with zero event log and zero lease.
+3. **[2.3 Level 2: Streaming, Leases, Coalescing & Gap Recovery](../nodus-sync-streaming/)** — solving live updates, viral interaction fan-out, and silent drops with instant serialize-once fan-out, 3-second global coalescing, and `prev_to_seq` gap recovery.
+4. **[2.4 Full Instance Sync & ActivityPub Deduplication](../nodus-sync-full-sync-and-ap-dedup/)** — enabling safe Nodus-to-Nodus full sync without echo loops or duplicate ActivityPub pushes.
+
+---
+
+**Next:** [2.1 Overview, Discovery & HTTP/3 Transport →](../nodus-sync/)

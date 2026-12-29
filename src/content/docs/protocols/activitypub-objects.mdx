@@ -1,0 +1,129 @@
+---
+title: "1.3 Activities, Addressing & Delivery Guarantees"
+description: "Four-visibility addressing matrix, supported ActivityPub verbs, Question polls, quotes, 60-second actor Update coalescing, Tombstones, and outbound retry backoff."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Once a signed envelope passes `INV-AP-01`, Nodus inspects its addressing (`to` / `cc`), dispatches the activity verb idempotently, and persists any outbound obligations in Postgres before touching the network.
+
+## Four-Visibility Addressing Matrix
+
+ActivityPub represents visibility implicitly through the presence of the special public collection URI (`https://www.w3.org/ns/activitystreams#Public`) and the actor's `followers` collection inside `to` and `cc`. Nodus normalizes this into four explicit visibility tiers on both inbound and outbound notes:
+
+| Visibility | `to` | `cc` | Who Can Read | Exposed in NSP v1? |
+| --- | --- | --- | --- | --- |
+| **`public`** | `as:Public` | actor `followers`, mentions | Everyone, public timelines, search, outbox | **Yes** (`INV-SYNC-01`) |
+| **`unlisted`** | actor `followers` | `as:Public`, mentions | Everyone with link; excluded from public discovery timelines | No (NSP v1 enforces `visibility = 'public'`) |
+| **`private`** *(followers-only)* | actor `followers` | mentions | Accepted followers and mentioned accounts only | **Never** (`INV-SYNC-01`) |
+| **`direct`** | mentioned actors only | *(none)* | Explicitly addressed recipients and author only | **Never** (`INV-SYNC-01`) |
+
+Inbound `Update` activities **re-read `to` and `cc`** and replace the stored visibility. If an author narrows a formerly public post to followers-only, it immediately drops out of public timelines, search results, and outboxes. Conversely, outbound `Update` activities carry the updated addressing so remote peers can apply the same narrowing.
+
+<Aside type="note" title="Read-time moderation gates">
+  Cached remote objects are never trusted merely because they arrived once. Every read path checks deleted/suspended account state, `instance_block` (`suspend` vs `silence`), personal domain blocks, active `domain_pause`, and quarantine rules. Unknown and moderated targets return the same `404` shape to prevent existence leaks.
+</Aside>
+
+## Supported Activity Types
+
+Nodus handles the core ActivityPub vocabulary plus widely deployed Fediverse extensions:
+
+| Activity | Inbound Handling | Outbound / Deduplication Note |
+| --- | --- | --- |
+| **`Create`** | Idempotent by activity `id`. Stores `Note` or `Question` object, resolves mentions/media/tags/quote references, and fans out to local followers. | Eligible for NSP `suppress_ap_push` when `public` and covered by an active lease. |
+| **`Update`** | Updates `Note`/`Question` body, re-evaluates addressing, bumps `edited_at`; on actors, refreshes profile metadata, custom emoji, roles, and blurhashes. | Actor `Update`s coalesce over a `60s` window. Public objects carry `_nodus_sync_version`. |
+| **`Delete`** | Tombstones by object `id` or activity `id`; deletes every live status when the target is an actor. Removes from live timelines immediately. | Idempotent across AP and NSP so stale `Create`/`Update` cannot resurrect a deleted post. |
+| **`Announce`** | Stores boost wrapper referencing the original post URI (never duplicating the underlying status row). | Fetches the boosted object if missing locally using a signed instance-actor `GET`. |
+| **`Like`** | Records favourite keyed on `(actor, status)`. Duplicate `Like` activities are no-ops. | Control-free interaction; may be suppressed on AP when NSP `interactions` is active. |
+| **`EmojiReact`** | Parsed explicitly alongside `Like` (including `Undo(EmojiReact)` with bare object references) to store Unicode and custom emoji reactions from Misskey/Pleroma peers. | Preserves custom emoji metadata and shortcodes for faithful rendering. |
+| **`Follow`** | Upserts remote actor, inserts pending or auto-accepted follow row according to `locked` policy, and queues `Accept` reply. | **Always ActivityPub (`INV-AP-02`).** Never suppressed by NSP. |
+| **`Accept` / `Reject`** | Matches the outstanding local `Follow` by activity `id` and transitions it to accepted or removed. | **Always ActivityPub (`INV-AP-02`).** |
+| **`Undo`** | Reverses `Follow`, `Like`, `Announce`, `EmojiReact`, or `Block`; `404`-tolerant when the target row is already absent. | **Always ActivityPub (`INV-AP-02`).** |
+| **`Move`** | Verifies bidirectional `alsoKnownAs` / `movedTo` relationship before migrating followers to the target actor. | **Always ActivityPub (`INV-AP-02`).** |
+| **`Block` / `Flag`** | Records actor/domain block or moderation report; stops outbound deliveries toward blocking domains. | **Always ActivityPub (`INV-AP-02`).** |
+
+## Polls (`Question`), Quotes & Tombstones
+
+### Polls (`Question`)
+
+Outbound statuses with polls serialize as ActivityPub `Question` objects carrying `oneOf` (single-choice) or `anyOf` (multiple-choice), `endTime`, and vote tallies. On intake, Nodus accepts both top-level `Question` objects and `Note` objects that attach or inline a `Question`. When an `Update` omits a previously present `Question`, Nodus handles poll withdrawal cleanly without discarding the post body.
+
+```json
+{
+  "id": "https://nodus.example/statuses/01jpoll",
+  "type": "Question",
+  "attributedTo": "https://nodus.example/users/alice",
+  "to": ["https://www.w3.org/ns/activitystreams#Public"],
+  "cc": ["https://nodus.example/users/alice/followers"],
+  "content": "<p>Preferred sync transport?</p>",
+  "oneOf": [
+    { "name": "HTTP/3 SSE", "type": "Note", "replies": { "type": "Collection", "totalItems": 18 } },
+    { "name": "WebSocket", "type": "Note", "replies": { "type": "Collection", "totalItems": 11 } }
+  ],
+  "endTime": "2026-12-31T00:00:00Z",
+  "_nodus_sync_version": 2
+}
+```
+
+### Quote Posts
+
+Quote references arrive across the Fediverse in multiple vendor spellings (`quoteUrl`, `quoteUri`, `_misskey_quote`, and ActivityStreams `quote`). Nodus normalizes them to one canonical quoted status URI, resolves the target lazily if it is not yet cached, and applies the same visibility and moderation read gates to the quoted card as to a standalone post.
+
+### Tombstones
+
+When a remote object is deleted or permanently removed, peers return either an HTTP `410 Gone` or an object with `"type": "Tombstone"`. Nodus records the deletion durably so that:
+
+- delayed retries of an older `Create` or `Update` cannot resurrect the status,
+- cached timelines emit a live deletion event, and
+- NSP v1 peers receive an authoritative `tombstone` event with an incremented `version`.
+
+```json
+{
+  "@context": "https://www.w3.org/ns/activitystreams",
+  "id": "https://nodus.example/statuses/01jgone",
+  "type": "Tombstone",
+  "formerType": "Note",
+  "deleted": "2026-12-29T21:10:04Z"
+}
+```
+
+## 60-Second Actor `Update` Coalescing
+
+Users rarely finish editing their profile in one click—they change a display name, tweak bio text, upload an avatar, and add a custom field within half a minute. Without coalescing, every edit would trigger a separate `Update(Person)` fan-out to every follower's shared inbox across the Fediverse.
+
+In `nodus-backend/crates/store/src/delivery.rs`, `enqueue_actor_update` enforces **`ACTOR_UPDATE_WINDOW_SECS = 60`**:
+
+- Repeated profile edits for the same account inside a 60-second window merge into the pending `Update` delivery row instead of queueing duplicate jobs.
+- Remote servers receive one coherent snapshot of the actor's latest state, cutting outbound fan-out bursts dramatically during onboarding and profile customization.
+
+## Outbound Delivery Queue, Backoff & Pause Handling
+
+Outbound ActivityPub delivery is strictly decoupled from user requests. Publishing a status commits both the status row and its delivery jobs inside Postgres (`federation_delivery`); the background delivery worker drains the queue outside any database transaction.
+
+```mermaid
+flowchart TD
+  PUB["Activity Committed"] --> FILTER{"Blocked or suppressed?"}
+  FILTER -->|Yes| DROP["Skip enqueue"]
+  FILTER -->|No| QUEUE["federation_delivery"]
+  QUEUE -->|2xx| DONE["Delivered"]
+  QUEUE -->|429 or 5xx| RETRY["Backoff 30s..1h (max 8)"]
+  QUEUE -->|4xx permanent| DEAD["Stop"]
+```
+
+Key delivery guarantees in `crates/store/src/delivery.rs`:
+
+- **Shared inbox preference:** One `POST` per remote host covers all followers on that host instead of one request per follower.
+- **Per-host fairness:** A slow or unresponsive peer cannot starve deliveries to healthy instances.
+- **Exponential backoff:** Transient failures wait `RETRY_BASE_SECS = 30`, doubling on each attempt (`30s, 60s, 120s, 240s, 480s, 960s, 1920s, 3600s`), capped at `RETRY_CAP_SECS = 3600` (1 hour) up to `MAX_ATTEMPTS = 8`.
+- **Pre-enqueue filtering:** Before writing a row, `enqueue_with` drops inboxes belonging to:
+  1. permanently blocked hosts (`instance_block`),
+  2. temporarily paused domains (`domain_pause`),
+  3. suspended remote actors (except for the `Block` / `Undo(Block)` activities themselves), and
+  4. public content scopes covered by an active NSP v1 lease with `suppress_ap_push = true` (leaving control and non-public activities untouched per `INV-AP-02`).
+- **At-least-once semantics:** Network timeouts after the peer accepted a payload can trigger a retry. Keying inbound idempotency on activity `id` ensures retries never duplicate rows.
+
+This completes the push-only ActivityPub foundation. It interoperates reliably with the entire Fediverse—yet even when implemented to the letter, five structural gaps remain. Chapter 1 closes by examining those five gaps directly.
+
+---
+
+**Next:** [1.4 Where Push-Only ActivityPub Falls Short →](../activitypub-limits/)

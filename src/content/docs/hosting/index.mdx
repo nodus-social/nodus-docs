@@ -1,31 +1,83 @@
 ---
-title: Hosting Overview
-description: Supported Nodus deployment topologies, required dependencies, and hardware sizing.
+title: 1.1 Choosing Your Deployment Path
+description: Decision guide comparing Nodus AIO, Multi-Role Docker Compose, and the umbrella binary with systemd, plus resource sizing and Book 2 chapter map.
 ---
 
-Nodus supports three deployment shapes running the exact same Rust binaries and database schema:
+import { Card, CardGrid, Aside } from "@astrojs/starlight/components";
 
-- **Nodus AIO (`ghcr.io/nodus-social/nodus-aio`):** Nextcloud-AIO-style master container running a setup wizard and managing sibling role containers over the Docker socket. Best for single-host self-hosting.
-- **Multi-role Docker Compose / Kubernetes:** Run each of the 10 published `nodus-backend-*` role images plus `nodus-web` independently. Best for production scale, rolling restarts, and isolated resource limits.
-- **Umbrella binary (`nodus <role>` / systemd):** A single compiled binary starting any role (`api`, `media-worker`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`, or `aio`).
+Nodus ships the exact same Rust binaries and PostgreSQL schema across every deployment shape. Whether you are running a personal instance on a single VPS or operating a multi-replica community behind Caddy and Valkey, you are choosing **how the roles are packaged and supervised**, not a different implementation or database format.
+
+This chapter helps you pick a topology that fits your team, hardware, and failure-isolation needs before you provision DNS, TLS, and PostgreSQL.
+
+## Compare the Three Deployment Shapes
+
+| Criterion | Nodus AIO | Multi-Role Compose | Umbrella Binary + Systemd |
+| --- | --- | --- | --- |
+| **Target operator** | Solo self-hoster | Teams, community & large instances | Linux/LXC operators preferring native units |
+| **Orchestration** | `ghcr.io/nodus-social/nodus-aio` master container over Docker socket | `docker-compose.yml` or Kubernetes running 10 backend role images + `nodus-web` | `/usr/local/bin/nodus <role>` (or per-role binaries) under `systemd` |
+| **Ingress** | Managed Caddy container over Unix sockets in `/var/run/app` | Reverse proxy (Caddy) routing to HTTP/SSE/WS listeners | Host Caddy (or LXC edge proxy) forwarding to TCP ports or sockets |
+| **Failure domains** | Per-role sibling containers orchestrated from one wizard | Independent container restart policies, replicas, and CPU/RAM caps | Per-unit `Restart=`, `ReadWritePaths=`, and memory limits |
+| **Upgrades** | Wizard **Pull updates & restart** (`POST /api/stack/update`) | Rolling `docker compose pull` + `--migrate-only` + atomic SSR swap | Binary swap + `systemctl restart` per unit |
+| **Scale ceiling** | Single Docker host (1 stack per host) | Horizontal `api` & `media` replicas, external Postgres & Valkey | Vertical or split across LXC/VM hosts |
 
 ```mermaid
-flowchart LR
-  Edge["Caddy HTTP/3 Edge"] --> Api["nodus-api :3000"]
-  Edge --> Web["nodus-web-server :8080"]
-  Edge --> SyncP["nodus-sync-provider :3010"]
-  Api --> Pg["PostgreSQL 15+"]
-  SyncP --> Pg
-  SyncL["nodus-sync-listener"] --> Pg
-  Api --> Valkey["Valkey (optional)"]
-  Api --> Translate["LibreTranslate (optional)"]
+flowchart TD
+  Start["New Nodus Instance"] --> Q1{"Single host and minimal ops?"}
+  Q1 -->|Yes| Q2{"Want a web setup wizard?"}
+  Q1 -->|No| Compose["Multi-Role Docker Compose"]
+  Q2 -->|Yes| AIO["Nodus AIO Master"]
+  Q2 -->|No| Systemd["Umbrella Binary + Systemd"]
+  AIO --> Prod["Same Postgres Schema (0001-0097)"]
+  Compose --> Prod
+  Systemd --> Prod
 ```
 
-## Runtime Dependencies
+<Aside type="tip" title="You can migrate between shapes later">
+  All three topologies share the same PostgreSQL schema (`0001`–`0097`), media content-addressing layout (`media/{source}/{layer}/{variant}`), and environment variable contract. Starting with Nodus AIO or a single systemd host does not lock you out of splitting `api`, `media`, and `sync-provider` across hosts later.
+</Aside>
 
-| Component | Required | Purpose |
-| --- | --- | --- |
-| **PostgreSQL 15+** (`pg_trgm`, `citext`, optional `pgvector`) | Yes | Authoritative state, migrations `0001`–`0097`, SQL timelines, sync logs, and queues. |
-| **Caddy** (or TLS proxy with HTTP/3) | Recommended | Terminates TLS, advertises `Alt-Svc: h3=":443"`, and routes `/api`, `/federation/sync/`, and SSR. |
-| **Valkey / Redis** | Optional | Multi-replica home timeline shard caching and cache invalidation fan-out. |
-| **LibreTranslate** | Optional | Piece-preserving post translation backed by a prunable Postgres cache (`0087_translations.sql`). |
+## Resource Sizing Guidelines
+
+The table below reflects practical baselines for Nodus's Rust backend, Leptos SSR shell, PostgreSQL 15+, and software `ffmpeg` transcoding. Video transcoding defaults to VP8 (`NODUS_MEDIA_VIDEO_CODEC=vp8`) because software VP8 encodes several times faster than VP9 on hosts without hardware encoders.
+
+| Tier | Local Users | CPU | RAM | Disk (OS + DB) | Media Storage | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Personal** | 1–25 | 2 vCPU | 2–4 GB | 20 GB SSD | 25+ GB | Nodus AIO or single-host systemd; Valkey optional. |
+| **Community** | 25–500 | 4–8 vCPU | 8–16 GB | 60 GB NVMe | 200+ GB | Multi-role Compose; dedicated Postgres; optional LibreTranslate. |
+| **Large / Relay** | 500+ | 8+ vCPU | 32+ GB | 150+ GB NVMe | Object store / RAID | 2+ `api` and `media` replicas, Valkey shard cache, dedicated `sync-provider` & `sync-listener`. |
+
+<Aside type="note" title="Watch tight root disks on container hosts">
+  Backend role images are compact Debian bookworm containers, whereas `nodus-web` bundles the SSR binary, WASM client assets, and Caddy. Keep at least 2–3 GB of free space on `/` for image pulls, and never unpack `nodus-web` onto a small backend host root filesystem. See [4.1 Upgrades, Migrations & Atomic SSR Swaps](./operations/).
+</Aside>
+
+## When to Split Optional Dependencies
+
+- **PostgreSQL 15+** is the **only hard dependency**. If Postgres is down, `/readyz` returns `503` and writes stop; timelines, sessions, job queues, and NSP v1 sync logs all live in Postgres.
+- **Valkey / Redis** (`NODUS_VALKEY_URL`) is optional. Without it, home timelines fall back cleanly to the pull path from Postgres. Add it once you run multiple `api` replicas or serve high timeline read volume.
+- **LibreTranslate** (`NODUS_TRANSLATE_URL`) is optional. It runs as a separate HTTP service (typically `http://<host>:5000/translate`) and caches translated HTML pieces in Postgres (`0087_translations.sql`).
+- **SMTP relay** (`NODUS_SMTP_HOST`) is optional. With it unset, new accounts are marked confirmed at creation; with `NODUS_REQUIRE_EMAIL_CONFIRMATION=true`, SMTP is mandatory and startup fails without it.
+
+## Book 2 Chapter Map
+
+<CardGrid>
+  <Card title="Part 1 — Foundations" icon="setting">
+    - [1.1 Choosing Your Deployment Path](./) — Topology guide and sizing.
+    - [1.2 DNS, TLS, Postgres & Keys](./prerequisites/) — Ports, extensions, optional services, and RSA keys.
+  </Card>
+  <Card title="Part 2 — Installation" icon="rocket">
+    - [2.1 Quick Start with Nodus AIO](./aio-quickstart/) — Wizard-driven single-host install.
+    - [2.2 Multi-Role Production Topology](./multi-role/) — All 10 backend images + `nodus-web` Compose template.
+    - [2.3 Umbrella Binary & Systemd](./umbrella-and-systemd/) — `nodus <role>` CLI and native unit files.
+  </Card>
+  <Card title="Part 3 — Edge & Configuration" icon="document">
+    - [3.1 Reverse Proxy, HTTP/3 & Streaming](./ingress-and-http3/) — Caddy QUIC, SSE flush rules, and SSR fallback.
+    - [3.2 Environment Variable Reference](./configuration/) — Core, Auth/OIDC, Federation, Media, and NSP v1 vars.
+    - [3.3 Security & Abuse Hardening](./security-hardening/) — Proxies, rate limits, SSRF blocks, and NSP allowlists.
+  </Card>
+  <Card title="Part 4 — Day-2 Operations" icon="approve-check">
+    - [4.1 Upgrades, Migrations & Atomic SSR Swaps](./operations/) — Zero-surprise rollouts and rollbacks.
+    - [4.2 Health Checks, Pruning & Troubleshooting](./monitoring-and-maintenance/) — Probes, `nodus-prune`, gRPC triggers, and recovery.
+  </Card>
+</CardGrid>
+
+**Next:** [1.2 DNS, TLS, Postgres & Keys →](./prerequisites/)

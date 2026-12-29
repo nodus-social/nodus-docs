@@ -1,17 +1,198 @@
 ---
-title: 3rd-Party Client Cookbook
-description: Practical guide for native and wasm32 apps integrating nodus-sdk.
+title: "2.3 Building a 3rd-Party Client Cookbook"
+description: Step-by-step Rust cookbook for building native CLI/desktop and wasm32 apps with nodus-sdk, including Cargo features, capability gating, OAuth sign-out, pagination by 10, SendQueue, and rich metadata rendering.
 ---
 
-## Choosing Cargo Features
+import { Aside, Steps, TabItem, Tabs } from "@astrojs/starlight/components";
 
-- Default (`["mastodon", "misskey"]`): connects seamlessly to Nodus, Mastodon, and Misskey instances.
-- `--no-default-features`: lean Nodus-only client talking purely to `nodus-protocol`.
-- `wasm` on `nodus-protocol`: compiles cleanly for `wasm32-unknown-unknown`.
+This cookbook walks through building a third-party Nodus, Mastodon, or Misskey client in Rust using `nodus-client-sdk`. Every snippet compiles against the workspace's canonical types and respects Nodus's server-side filtering, pagination, and sign-out contracts.
 
-## Best Practices
+## 1. Choose Your Cargo Features
 
-1. **Read `/api/v1/meta` first** to gate optional UI (reactions, groups, libraries, layout editor, translation) on server capabilities rather than hardcoding host checks.
-2. **Paginate by `10`** using server-backed `offset:` cursors and SQL filters rather than downloading full user histories.
-3. **Render natural media aspect ratios** from `meta.original` / `meta.small` alongside the server-provided blurhash placeholder to eliminate layout shifts.
-4. **Perform real server-side sign-out** (revoke the token/session on the backend before clearing local cache).
+<Tabs>
+  <TabItem label="Native (All Dialects)">
+    Talks to Nodus, Mastodon, and Misskey instances using `reqwest` (`rustls` + `webpki-roots`):
+
+    ```toml
+    [dependencies]
+    nodus-client-sdk = { git = "https://github.com/nodus-social/nodus-sdk", features = ["native"] }
+    # default = ["mastodon", "misskey"] are already enabled
+    ```
+  </TabItem>
+  <TabItem label="Native (Nodus-Only Lean)">
+    Drops both compatibility adapters when you only target Nodus servers:
+
+    ```toml
+    [dependencies]
+    nodus-client-sdk = {
+      git = "https://github.com/nodus-social/nodus-sdk",
+      default-features = false,
+      features = ["native"]
+    }
+    ```
+  </TabItem>
+  <TabItem label="Browser (wasm32)">
+    Compiles cleanly for `wasm32-unknown-unknown` using `gloo-net` and `web-sys`:
+
+    ```toml
+    [dependencies]
+    nodus-client-sdk = { git = "https://github.com/nodus-social/nodus-sdk", features = ["wasm"] }
+    ```
+  </TabItem>
+</Tabs>
+
+## 2. Initialize Against Nodus, Mastodon, or Misskey
+
+Use `Probe` / `Protocol` to detect which dialect an instance speaks, then construct **one** `Sdk<AnyInstance<T>, D, P, C>`.
+
+```rust
+use std::rc::Rc;
+use nodus_client_sdk::core::Instance;
+use nodus_client_sdk::{
+    AnyInstance, MemoryPersistence, Protocol, ReqwestTransport, Sdk, SystemClock,
+    discovery::DiscoveryClient,
+};
+
+fn build_sdk(
+    host: &str,
+    protocol: Protocol,
+    access_token: String,
+    discovery_base: &str,
+) -> Result<Rc<Sdk<AnyInstance<ReqwestTransport>, DiscoveryClient, MemoryPersistence, SystemClock>>, Box<dyn std::error::Error>> {
+    let instance = Instance::parse(host)?;
+    let transport = ReqwestTransport::new()?;
+    let api = AnyInstance::for_protocol(protocol, &instance, access_token, transport);
+
+    // Replace DiscoveryClient with a no-op double if you only want instance timelines.
+    let discovery = DiscoveryClient::new(discovery_base)?;
+    let sdk = Sdk::new(api, discovery, MemoryPersistence::new(), SystemClock);
+    Ok(Rc::new(sdk))
+}
+```
+
+<Aside type="tip" title="Avoid Reference Cycles in Event Loops">
+  Immediately after wrapping `Sdk` in `Rc::new(...)`, pass `Sdk::downgrade(&sdk)` (`WeakSdk`) into streaming callbacks, timers, and `online`/`offline` listeners. Never capture a strong `Rc<Sdk>` inside a long-lived listener.
+</Aside>
+
+## 3. Gate Optional UI on Capabilities, Not Hostnames
+
+Before rendering reactions, groups, libraries, polls, or batch calls, check `Capabilities` loaded from `GET /api/v1/meta` (or the probed baseline for Mastodon/Misskey):
+
+```rust
+use nodus_client_sdk::{Capabilities, Feature};
+
+fn can_show_groups(caps: &Capabilities) -> bool {
+    caps.supports(Feature::Groups)
+}
+
+fn can_show_libraries(caps: &Capabilities) -> bool {
+    caps.supports(Feature::Libraries)
+}
+
+fn can_use_server_profile_filters(protocol: nodus_client_sdk::Protocol) -> bool {
+    // True on Nodus; Mastodon/Misskey adapters fall back to local DOD filtering.
+    protocol.supports_server_profile_queries()
+}
+```
+
+Because `nodus-protocol` tracks all 75 features in a `Copy` bitset (`ActiveFeatures`), capability checks are zero-allocation branch checks.
+
+## 4. OAuth Sign-In and Real Server-Side Sign-Out
+
+<Steps>
+  1. **Register your app** dynamically (`POST /api/v1/apps`) or reuse your stored `AppRegistration` (whose `Debug` impl redacts `client_secret`).
+  2. **Complete OAuth 2.1 + PKCE** in the browser or system webview and store the resulting bearer token in your platform keychain (or isolated auth store — never in `AppState::session` and never inside `nodus-sdk-cache:v1:`).
+  3. **Verify credentials and dispatch `SignedIn`:** `sdk.sign_in()` calls `verify_credentials`, mints a `Session` (without the token), and bumps `session_epoch`.
+  4. **Perform real server-side sign-out:** always **revoke the token on the server** (`POST /oauth/revoke` or `DELETE /api/v1/auth/sessions/{id}`) *before* calling `sdk.sign_out().await?`. `Sdk::sign_out` dispatches `Command::SignedOut` (clearing every handle in `AppState` and bumping `session_epoch`) and propagates `persistence.clear()` errors loudly.
+</Steps>
+
+```rust
+async fn full_sign_out<I, D, P, C>(
+    sdk: &Sdk<I, D, P, C>,
+    revoke_on_server: impl std::future::Future<Output = ()>,
+) -> Result<(), nodus_client_sdk::SdkError<I::Error, D::Error>>
+where
+    I: nodus_client_sdk::InstanceApi,
+    D: nodus_client_sdk::Discovery,
+    P: nodus_client_sdk::Persistence,
+    C: nodus_client_sdk::Clock,
+{
+    revoke_on_server.await;
+    sdk.sign_out().await
+}
+```
+
+## 5. Paginate by `10` with Server Filters
+
+Always request compact pages of `10` items using Nodus's SQL-backed `ProfilePostQuery` and `FollowListQuery` instead of downloading entire user histories:
+
+```rust
+use nodus_client_sdk::core::model::{LocalId, PageParams};
+use nodus_client_sdk::{
+    InstanceApi, ProfilePostFilter, ProfilePostQuery, ProfilePostSort,
+};
+
+async fn fetch_popular_media_posts<I: InstanceApi>(
+    api: &I,
+    account_id: &LocalId,
+    cursor: Option<String>,
+) -> Result<(Vec<nodus_client_sdk::core::model::Status>, Option<String>), I::Error> {
+    let query = ProfilePostQuery {
+        filter: ProfilePostFilter::Media,
+        sort: ProfilePostSort::Liked,
+    };
+    let params = PageParams {
+        limit: Some(10),
+        max_id: cursor,
+        ..PageParams::default()
+    };
+    let page = api.account_statuses_query(account_id, &query, params).await?;
+    Ok((page.items, page.next_max_id))
+}
+```
+
+On Nodus, `account_statuses_query` sends `only_media=true&sort=liked&limit=10` to PostgreSQL and advances via `offset:` cursors. On Mastodon and Misskey, the default trait impl falls back cleanly to `query.apply_local(page.items)`.
+
+## 6. Optimistic Mutations via `SendQueue`
+
+For compose, reply, delete, and follow actions, enqueue into `SendQueueState` with a stable `txn_id` (matching the draft's `idempotency_key`) so offline edits survive restarts and never duplicate on retry:
+
+```rust
+use nodus_client_sdk::{
+    Command, LocalEchoStatus, QueuedAction, QueuedItem, SendQueueState,
+};
+use nodus_client_sdk::core::model::Draft;
+
+fn queue_post(mut queue: SendQueueState, draft: Draft, txn_id: String, now_ms: i64) -> Command {
+    queue.enqueue(QueuedItem {
+        txn_id,
+        action: QueuedAction::PostStatus(draft),
+        created_at: now_ms,
+        status: LocalEchoStatus::Pending,
+        parent_txn_id: None,
+        next_retry_at: None,
+        error_kind: None,
+    });
+    Command::SendQueueUpdated(queue)
+}
+```
+
+Check `queue.wedged` in your UI: transient errors (`429`, `5xx`, timeouts) back off automatically up to `MAX_TRANSIENT_RETRIES` (5), whereas permanent errors pause FIFO flushing and surface a retry/discard control.
+
+## 7. Render Decorations, Reactions & BlurHash Metadata
+
+When drawing cards in native or web UIs, read these canonical fields directly from `Status` and `Account`:
+
+1. **Media dimensions & zero-shift framing:** read `attachment.meta.original` (falling back to `meta.small`) for `(width, height)`. Reserve the exact aspect ratio box *before* decoding the image so loading or uncensoring never jumps scroll position.
+2. **BlurHash placeholder:** decode `attachment.blurhash` to a tiny **12×12** PNG or RGBA buffer and cache by hash string (bounded capacity, e.g. 512 entries). Stretch it cleanly behind the real image (`background-size: 100% 100%`).
+3. **Custom emoji reactions:** render each reaction count with its attached emoji URL if remote (`:name@server:`) so federated Misskey/Nodus reactions display faithfully without falling back to raw shortcodes.
+4. **Avatar decorations & roles:** overlay any decoration asset using the same bounding box as the avatar, keep decorative overlays `aria-hidden="true"`, and read `account.role` / `staff_role` for badges.
+5. **Sensitive reveal memory:** remember revealed status IDs in an in-memory session set so liking, boosting, or opening a thread does not re-blur media the user already uncovered.
+
+<Aside type="caution" title="Respect Rate Limits & Backfill Signals">
+  If an endpoint returns HTTP `429`, honor `Retry-After` (mapped to `Error::RateLimited { retry_after_s }`). If a follower/following response carries `x-nodus-backfill: pending`, display the loaded slice plus the real account total (e.g. `10 of 3338 loaded`) rather than treating a short first page as complete.
+</Aside>
+
+---
+
+**Next:** [3.1 Core-First SSR, JSON Islands & Instant Prefetch →](../web-architecture/)

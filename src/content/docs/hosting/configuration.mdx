@@ -1,34 +1,116 @@
 ---
-title: Environment Configuration
-description: Core, federation, security, and Nodus Sync Protocol v1 environment variables.
+title: 3.2 Environment Variable Reference
+description: Complete verified reference of Nodus environment variables across Core & Database, Auth/OIDC/Proxies, Federation/Media/Translation, and NSP v1.
 ---
 
-Every service reads configuration from environment variables at startup. Keep database credentials, OAuth secrets, and signing keys (`NODUS_FEDERATION_KEY_PATH` / `NODUS_FEDERATION_KEY`) out of container images and source control.
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 
-## Core, Auth & Federation Variables
+Every Nodus service reads its configuration from environment variables at startup. Malformed numeric values, invalid codecs (`NODUS_MEDIA_VIDEO_CODEC`), half-configured bootstrap credentials, or invalid proxy CIDRs fail startup immediately with an error naming the offending variable.
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `NODUS_DATABASE_URL` | — | PostgreSQL connection string shared by all backend services. |
-| `NODUS_DOMAIN` / `NODUS_BASE_URL` | — | Canonical federation domain (e.g. `nodus.example`) and HTTPS base URL. |
-| `NODUS_BIND` | `0.0.0.0:3000` | HTTP listen address (override per role in multi-service deployments). |
-| `NODUS_FEDERATION_KEY_PATH` | — | Path to PKCS#8 RSA private key PEM (`NODUS_FEDERATION_KEY` inline fallback). |
-| `NODUS_AUTHORIZED_FETCH` | `false` | Require signed HTTP fetches on ActivityPub content paths. |
-| `NODUS_TRUSTED_PROXIES` | empty | CIDR allowlist required before trusting forwarded client IP headers (`INV-HOST-02`). |
-| `NODUS_VALKEY_URL` | unset | Enables Valkey-backed home timeline caching and cross-replica invalidation. |
-| `NODUS_REMOTE_STATUS_RETENTION_DAYS` | `14` | TTL for unreferenced cached remote statuses swept by `nodus-prune` (`0` disables). |
+<Aside type="caution" title="Keep secrets out of images and Git">
+  Store `NODUS_DATABASE_URL`, `TOKEN_ENC_KEY`, `NODUS_OIDC_CLIENT_SECRET`, `NODUS_SMTP_PASSWORD`, `NODUS_VAPID_PRIVATE_KEY`, and `NODUS_FEDERATION_KEY_PATH` in root-readable env files (`chmod 0600`) or secret mounts.
+</Aside>
 
-## Nodus Sync Protocol v1 Variables
+<Tabs>
+  <TabItem label="Core & Database">
+    | Variable | Default | Service / Purpose |
+    | --- | --- | --- |
+    | `NODUS_DATABASE_URL` | `postgres://nodus:nodus@localhost/nodus` | All backend roles. PostgreSQL 15+ connection string. |
+    | `NODUS_DATABASE_CONNECTIONS` | `10` | All backend roles. Max SQL pool connections per process. |
+    | `NODUS_DOMAIN` | `localhost` | All roles. Canonical instance domain (e.g. `nodus.example`). |
+    | `NODUS_BASE_URL` | `https://<NODUS_DOMAIN>` | All roles. Public base URL without trailing slash. |
+    | `NODUS_TITLE` | `Nodus` | `api`. Instance display title. |
+    | `NODUS_DESCRIPTION` | empty | `api`. Instance description shown in metadata and SSR. |
+    | `NODUS_CONTACT_EMAIL` | unset | `api`. Administrative contact email. |
+    | `NODUS_BIND` | `0.0.0.0:3000` | `api`, `media`, `feed`, `docs` (`:3006`), `propagator` (`:3008`), `sync-provider` (`:3010`). HTTP listen address (TCP or Unix socket path). |
+    | `NODUS_MEDIA_BIND` | `0.0.0.0:3003` | `nodus aio` only. Media listener address inside `aio`. |
+    | `NODUS_DOCS_BIND` / `NODUS_DOCS_GRPC_BIND` | `0.0.0.0:3006` / `0.0.0.0:3007` | `docs` / `aio`. OpenAPI HTTP UI and internal gRPC ingest bind. |
+    | `NODUS_DOCS_GRPC_URL` | unset | `api` and services. Target URL to push OpenAPI specs to `docs`. |
+    | `NODUS_PROPAGATOR_BIND` / `NODUS_PROPAGATOR_GRPC_BIND` | `0.0.0.0:3008` / `0.0.0.0:3009` | `propagator` / `aio`. Micro-batched SSE and internal gRPC bind. |
+    | `NODUS_PROPAGATOR_BATCH_MS` / `NODUS_PROPAGATOR_MAX_BATCH` | service default | `propagator`. Micro-batch flush window and max batch size. |
+    | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` | unset | Workers (`scan`, `prune`, `calc`, `sync-listener`). gRPC `Control` listener. **Set only one, not both.** |
+    | `NODUS_VALKEY_URL` | unset | `api`. Enables Valkey/Redis home timeline cache and invalidation pub/sub. |
+    | `NODUS_VALKEY_CHANNEL` | service default | `api`. Override pub/sub channel name for Valkey invalidations. |
+    | `NODUS_HOME_SHARDS` / `NODUS_HOME_SHARD_URLS` / `NODUS_HOME_CAP` | unset | `api`. Optional sharded Valkey home timeline cache tuning. |
+    | `NODUS_STREAM_BUFFER` | service default | `api` / `store`. In-process live stream ring buffer capacity. |
+    | `NODUS_ROLE_DRY_RUN` | unset | Umbrella CLI `nodus`. Same as passing `--dry-run`. |
+    | `NODUS_AIO_DISABLE_DOCS` / `NODUS_AIO_DISABLE_PROPAGATOR` | unset | `nodus aio`. Set to `1`/`true` to omit `docs` or `propagator`. |
+    | `NODUS_LISTEN` / `NODUS_ASSET_DIR` / `NODUS_SESSIONS` | `127.0.0.1:8080` / `/srv/nodus` | `nodus-web-server`. SSR bind address, static asset dir, and session store path. |
+    | `NODUS_INSTANCE_HOST` / `NODUS_HYDRATE_URL` / `NODUS_HYDRATE_TOKEN` / `NODUS_TRY_HYDRATE` | unset | `nodus-web-server`. Target instance host and backend hydration URL (`NODUS_TRY_HYDRATE=1`). |
+  </TabItem>
+  <TabItem label="Auth, OIDC & Proxies">
+    | Variable | Default | Service / Purpose |
+    | --- | --- | --- |
+    | `NODUS_BOOTSTRAP_EMAIL` | unset | `api`. First admin email. **Must be set together with username & password.** |
+    | `NODUS_BOOTSTRAP_USERNAME` | unset | `api`. First admin handle (idempotent on existing account). |
+    | `NODUS_BOOTSTRAP_PASSWORD` | unset | `api`. First admin password (never overwrites an existing password). |
+    | `NODUS_AUTH_SECURE_COOKIES` | `true` | `api`. Set `false` only for HTTP-only local dev tests. |
+    | `NODUS_REGISTRATIONS_OPEN` | `false` | `api`. Allow public sign-ups at `/auth/register`. |
+    | `NODUS_REQUIRE_EMAIL_CONFIRMATION` | `false` | `api`. Require confirmed email before posting/following. **Requires `NODUS_SMTP_HOST`.** |
+    | `NODUS_ACCOUNT_DELETE_GRACE_DAYS` | `30` | `api` / `prune`. Grace period before tombstone profile/key erasure. |
+    | `TOKEN_ENC_KEY` | unset | `feed`, `calc`. Base64 32-byte key sealing stored instance tokens (**no `NODUS_` prefix**). |
+    | `NODUS_TRUSTED_PROXIES` | empty | `api` / HTTP listeners. Comma-separated CIDRs trusted to supply `X-Forwarded-For`. |
+    | `NODUS_INTERNAL_SOURCES` | `127.0.0.1/32,::1/128` | `api`. Comma-separated CIDRs given the separate internal SSR rate-limit lane. |
+    | `NODUS_OIDC_ISSUER` | unset | `api` (`crates/auth/src/oidc.rs`). OIDC issuer URL (enables SSO when paired with client ID/secret). |
+    | `NODUS_OIDC_CLIENT_ID` | unset | `api`. OAuth client ID registered with the OIDC provider. |
+    | `NODUS_OIDC_CLIENT_SECRET` | unset | `api`. OAuth client secret for the OIDC provider. |
+    | `NODUS_OIDC_PROVIDER_NAME` | `SSO` | `api`. Display label shown on the login button. |
+    | `NODUS_OIDC_SCOPES` | `openid profile email` | `api`. Space-separated scopes requested from the OIDC issuer. |
+    | `NODUS_OIDC_REDIRECT_URI` | `https://<NODUS_DOMAIN>/auth/oidc/callback` | `api`. Override callback URL registered with the IdP. |
+    | `NODUS_SMTP_HOST` | unset | `api`. Enables transactional mail outbox worker when set. |
+    | `NODUS_SMTP_PORT` | `587` / `465` / `25` | `api`. Defaults by `NODUS_SMTP_TLS` (`starttls` / `implicit` / `none`). |
+    | `NODUS_SMTP_TLS` | `starttls` | `api`. `starttls`, `implicit`, or `none` (trusted relay only). |
+    | `NODUS_SMTP_USERNAME` / `NODUS_SMTP_PASSWORD` | unset | `api`. Optional SMTP auth; must be set together. |
+    | `NODUS_SMTP_FROM` | unset | `api`. Required sender address when `NODUS_SMTP_HOST` is set. |
+    | `NODUS_VAPID_PUBLIC_KEY` / `NODUS_VAPID_PRIVATE_KEY` | unset | `api`. Base64url P-256 key pair for Web Push (`501` if unset; both required). |
+    | `NODUS_VAPID_SUBJECT` | `mailto:admin@<NODUS_DOMAIN>` | `api`. `sub` claim embedded in VAPID JWTs. |
+  </TabItem>
+  <TabItem label="Federation, Media & Translation">
+    | Variable | Default | Service / Purpose |
+    | --- | --- | --- |
+    | `NODUS_FEDERATION_KEY_PATH` | unset | `api`, `sync-listener`. Path to PKCS#8 RSA-2048 private key PEM (preferred). |
+    | `NODUS_FEDERATION_KEY` | unset | `api`, `sync-listener`. Inline PEM fallback if key path is unset. |
+    | `NODUS_AUTHORIZED_FETCH` | `false` | `api`. Require RSA-SHA256 HTTP Signatures on ActivityPub reads. |
+    | `NODUS_ALLOW_PRIVATE_HOSTS` | empty | `api`, `web-server`. Comma-separated hostnames permitted to resolve to RFC1918/private IPs. |
+    | `NODUS_ALLOW_INSECURE_PEERS` | empty | `api`. Comma-separated hostnames allowed over plain `http://` (lab use only). |
+    | `NODUS_MEDIA_DIR` | `./media` (`/var/lib/nodus/media` in containers) | `api`, `media`, `prune`. Root storage path for uploaded originals. |
+    | `NODUS_MEDIA_VARIANTS_DIR` | `<NODUS_MEDIA_DIR>/variants` | `api`, `media`. Root path for SHA-256 content-addressed variants. |
+    | `NODUS_MEDIA_VIDEO_CODEC` | `vp8` | `api`, `media`. WebM encoder: `vp8` (fast software default) or `vp9`. |
+    | `NODUS_MEDIA_NODE` / `NODUS_MEDIA_ENDPOINT` | unset | `media`. Cluster node identity and reachable endpoint for media clustering. |
+    | `NODUS_MEDIA_CLUSTER_URL` / `NODUS_MEDIA_INTERNAL_URL` / `NODUS_MEDIA_CLUSTER_TOKEN` | unset | `api`, `media`. Internal media cluster routing and shared auth token. |
+    | `NODUS_MEDIA_REPAIR` / `NODUS_MEDIA_REPAIR_SECS` | enabled / built-in interval | `media`. Set `NODUS_MEDIA_REPAIR=off` to disable background repair walk. |
+    | `NODUS_FFMPEG` / `NODUS_FFPROBE` | `ffmpeg` / `ffprobe` | `api`, `media`. Override binary paths if outside `$PATH`. |
+    | `NODUS_REMOTE_STATUS_RETENTION_DAYS` | `14` | `prune`. Days to retain unreferenced cached remote statuses (`0` disables). |
+    | `NODUS_TRANSLATE_URL` | unset | `nodus-web-server`. LibreTranslate endpoint (e.g. `http://10.0.1.20:5000/translate`). |
+    | `NODUS_TRANSLATE_API_KEY` | unset | `nodus-web-server`. Optional API key forwarded to LibreTranslate. |
+    | `NODUS_RATE_LIMIT_PUBLIC_RPM` / `NODUS_RATE_LIMIT_PUBLIC_BURST` | `120` / `30` | `api`. Anonymous/public read token bucket per process. |
+    | `NODUS_RATE_LIMIT_RESOLVE_RPM` / `NODUS_RATE_LIMIT_RESOLVE_BURST` | `10` / `5` | `api`. Stricter bucket for authenticated `resolve=true` search. |
+    | `NODUS_RATE_LIMIT_INTERNAL_RPM` / `NODUS_RATE_LIMIT_INTERNAL_BURST` | `600` / `100` | `api`. Separate bucket for `NODUS_INTERNAL_SOURCES` SSR reads. |
+    | `NODUS_OUTBOUND_CONCURRENCY` | `8` | `api`. Max concurrent request-triggered outbound fetches per process. |
+    | `NODUS_OUTBOUND_PER_HOST_RPM` / `NODUS_OUTBOUND_PER_HOST_BURST` | `60` / `10` | `api`. Per-host outbound fetch refill and burst cap. |
+    | `NODUS_OUTBOUND_GLOBAL_RPM` / `NODUS_OUTBOUND_GLOBAL_BURST` | `240` / `40` | `api`. Process-wide outbound fetch refill and burst cap. |
+    | `NODUS_OUTBOUND_ACQUIRE_TIMEOUT_MS` | `250` | `api`. Wait cap for a concurrency slot before local truncation. |
+  </TabItem>
+  <TabItem label="NSP v1 Provider & Listener">
+    | Variable | Default | Service / Purpose |
+    | --- | --- | --- |
+    | `NODUS_SYNC_PROVIDER_BIND` | `0.0.0.0:3010` | `sync-provider`. HTTP/SSE/WS bind address (falls back to `NODUS_BIND`). |
+    | `NODUS_SYNC_FULL_POLICY` | `allowlist` | `sync-provider`. Policy for `instance_public` full sync: `allowlist`, `open`, or `disabled` (`off`/`none`). |
+    | `NODUS_SYNC_FULL_ALLOWLIST` | empty | `sync-provider`. Comma-separated peer domains allowed full `instance_public` leases. |
+    | `NODUS_SYNC_INTERACTIONS_COALESCE_MS` | `3000` | `sync-provider`. Dirty-status grouping window for interaction deltas (`<= 30000`). |
+    | `NODUS_SYNC_EVENT_RETENTION_SECS` | `604800` | `sync-provider` / `prune`. Event log retention in seconds (7 days default, minimum `3600`). |
+    | `NODUS_SYNC_HTTP3_ALT_SVC` | `h3=":443"; ma=86400` | `sync-provider`. `Alt-Svc` header on discovery and stream responses (empty disables). |
+    | `NODUS_SYNC_PEERS` | empty | `sync-listener`. Comma-separated seed peers: `host` (`watch`) or `host:instance_public`. |
+    | `NODUS_SYNC_SUPPRESS_AP_PUSH` | `true` | `sync-listener`. Request outbound AP push suppression on active public NSP leases. |
+    | `NODUS_SYNC_TRANSPORT` | `sse` | `sync-listener`. Live Level 2 stream transport: `sse` or `ws` (`websocket`). |
+    | `NODUS_SYNC_RECONCILE_INTERVAL_SECS` | `21600` | `sync-listener`. Level 1 dedup audit interval in seconds (6 h default, minimum `60`). |
+  </TabItem>
+</Tabs>
 
-| Variable | Default | Service / Notes |
-| --- | --- | --- |
-| `NODUS_SYNC_PROVIDER_BIND` | `0.0.0.0:3010` | `sync-provider`: HTTP/SSE/WS bind address. |
-| `NODUS_SYNC_FULL_POLICY` | `allowlist` | `sync-provider`: `allowlist`, `open`, or `disabled` for `instance_public` full sync. |
-| `NODUS_SYNC_FULL_ALLOWLIST` | empty | `sync-provider`: comma-separated approved peer domains. |
-| `NODUS_SYNC_INTERACTIONS_COALESCE_MS` | `3000` | `sync-provider`: global dirty-status grouping window for `interactions`. |
-| `NODUS_SYNC_EVENT_RETENTION_SECS` | `604800` | `sync-provider` / `prune`: 7-day `sync_event` log retention window. |
-| `NODUS_SYNC_HTTP3_ALT_SVC` | `h3=":443"; ma=86400` | `sync-provider`: `Alt-Svc` header advertised on discovery/stream (empty disables). |
-| `NODUS_SYNC_PEERS` | empty | `sync-listener`: comma-separated seed peers (`host` or `host:instance_public`). |
-| `NODUS_SYNC_SUPPRESS_AP_PUSH` | `true` | `sync-listener`: request AP push suppression on active public NSP leases. |
-| `NODUS_SYNC_TRANSPORT` | `sse` | `sync-listener`: live stream transport (`sse` or `ws`). |
-| `NODUS_SYNC_RECONCILE_INTERVAL_SECS` | `21600` | `sync-listener`: Level 1 dedup audit interval (6 hours). |
+## Notes on Defaults & Validation
+
+- **Invitations & approvals** are stored in Postgres (`0086_invites_and_oidc.sql`) and managed through the admin API/UI rather than static env vars.
+- **Email confirmation safety:** Setting `NODUS_REQUIRE_EMAIL_CONFIRMATION=true` without `NODUS_SMTP_HOST` intentionally exits at startup so you cannot lock users out silently. Existing credentials predating the `confirmed_at` column are treated as unconfirmed — backfill them before enabling the switch.
+- **Per-replica rates:** Inbound rate limits and outbound fetch budgets are process-local. Divide per-process values by your `api` replica count when targeting a strict fleet ceiling.
+
+**Next:** [3.3 Security & Abuse Hardening →](../security-hardening/)

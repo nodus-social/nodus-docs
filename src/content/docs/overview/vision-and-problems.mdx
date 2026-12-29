@@ -1,0 +1,105 @@
+---
+title: "1.2 The Fediverse Problems Nodus Solves"
+description: "Five recurring pain points on traditional Fediverse instances—and how Nodus resolves each one end-to-end across protocol, backend, SDK, and UI."
+---
+
+import { Aside, Tabs, TabItem } from "@astrojs/starlight/components";
+
+If you have spent more than a week on the Fediverse, you already know the rough edges. None of them are fatal on their own, which is why the network thrived anyway. Together, however, they create constant friction for users, client authors, and server administrators.
+
+Nodus started by naming five concrete pain points and designing the entire stack—database, federation, SDK, and browser UI—to solve them systematically instead of papering over them with UI workarounds.
+
+## Pain Point 1: Cold-Link Empty Profiles & Ghost Deletions
+
+Imagine someone shares a link to an active creator on another server, `@alice@misskey.example`. You click it from your home instance. On a traditional server, you might see an empty timeline, `"0 posts"` next to a follower count of 3,300, and no way to browse older replies or media—because nobody on your server followed Alice before you clicked.
+
+Worse, suppose Alice deletes a post an hour later, or edits a typo. If your server missed the single inbound ActivityPub push (or never received it because Alice was not followed locally), that deleted post lingers in your database as a ghost forever.
+
+### How Nodus solves it end-to-end
+
+- **Bounded synchronous first page:** When you open a remote profile, Nodus fetches only `10` items synchronously (`SYNC_MAX_ITEMS = 10`, `MISSKEY_SYNC_LIMIT = 10`), giving you immediate, real content without stalling your request or flooding the remote host.
+- **Polite persisted graph backfill:** Background walks persist `(account_id, kind, next_cursor, completed_at)` in `account_graph_backfill`. For Misskey peers, Nodus prefers native `POST /api/users/{followers,following}` (100 full user records per page), falling back to ActivityPub `OrderedCollection`. Walks are serialized to **1 active walk per host**, wait `1.2s` between pages, cap bursts at `30` pages, honor `429`/`503` + `Retry-After` cooldowns (`30s..=900s`), and **never diff-stop** before `completed_at IS NOT NULL`.
+- **Reliable deletion cleanup:** Outbox window reconciliation, thread `404`/`410` pruning, TTL retention, live remote WebSocket delete events, and **Nodus Sync Protocol v1 (`nodus.sync.v1`)** tombstones keep unfollowed profiles honest instead of freezing them in time.
+
+## Pain Point 2: Spinner Walls & Scroll Jumps on Mobile
+
+Open a thread or tap a user profile on a typical JavaScript SPA Fediverse client over a mobile connection. First you get an empty shell. Then a spinning circle. Then `"Loading thread…"`. Then `"Loading replies…"`. Once images finally arrive, they push text downward just as your thumb taps a button—triggering a misclick.
+
+### How Nodus solves it end-to-end
+
+- **Core-first SSR with `#nodus-page` JSON islands:** Both signed-in and signed-out SSR render real threads and profiles (`/@user@host/{id}`, `/@user@host`) and embed structured state inside `#nodus-page`. Before mounting, `nodus-web` adopts that island synchronously (`adopt_pending()`), so first paint is complete content.
+- **0 ms warm navigation:** Clicking a cached profile, thread, or Feed post commits synchronously with zero network wait. Cold links run a bounded 2.5 s fetch for *only* the core entity before swapping routes, cancelling stale clicks via `NAV_SEQ`.
+- **Zero passive loading banners:** Cold/backfill gaps show pure `aria-hidden="true"` skeletons matching final row heights. Images and video thumbnails carry natural dimensions and BlurHash placeholders from the backend, reserving exact `aspect-ratio` space so uncensoring or loading media **never shifts layout**.
+- **Mobile runtime discipline:** Global revision counters are memoized, sticky mobile bars avoid expensive `backdrop-blur`, status cards use `[contain:layout_style]`, and scroll-in hydration avoids double-mounting cards.
+
+## Pain Point 3: Duplicated Client Protocol Logic
+
+Across the Fediverse, every client—web, iOS, Android, desktop—reinvents the same fragile machinery: pagination cursors, gap detection, optimistic likes/boosts, retry queues when the subway enters a tunnel, capability detection across server forks, and streaming reconnect backoff. Worse, when a client discovers a bug in cursor merging, every other client still has the same bug.
+
+### How Nodus solves it end-to-end
+
+Inspired by `matrix-rust-sdk`, Nodus moves all protocol and state logic into a single reusable Rust crate graph: **`nodus-sdk`**.
+
+```mermaid
+flowchart LR
+  UI["UI Layer (nodus-web or App)"] --> Cmd["Sdk::dispatch(Command)"]
+  Cmd --> State["AppState (LinkedChunk + LRU)"]
+  State --> UI
+  Cmd --> Queue["Offline SendQueue"]
+  State --> Persist["VersionedPersistence"]
+  Queue --> Proto["nodus-protocol / Adapters"]
+```
+
+- **One state machine, many frontends:** `AppState`, `Command`, `LinkedChunk` timeline gaps, LRU-bounded entity caches, `VersionedPersistence`, `WeakSdk` stream sinks, and in-flight request deduplication live once in `nodus-sdk`.
+- **Thin rendering layers:** `nodus-web` renders SDK state and dispatches commands; it owns no scoring, pagination math, or duplicate cache logic.
+- **Shared capability vocabulary:** `/api/v1/meta` and `/api/v1/nodus/capabilities` publish a closed vocabulary (`meta::FEATURES`) verified in Rust tests against `nodus_protocol::Feature::ALL` and per-protocol probed baselines for Mastodon and Misskey. Clients know *before painting* which surfaces exist—never guessing from surprise 404s.
+
+## Pain Point 4: The Mastodon vs. Misskey Ecosystem Split
+
+Historically, joining the Fediverse meant picking a cultural and technical island. Mastodon gave you the largest ecosystem of mobile apps and familiar moderation tools—but no emoji reactions, no avatar decorations, no per-image sensitivity, and sparse remote profile browsing. Misskey gave you expressive reactions, roles, animated `isCat` ears, and rich local/remote timelines—but broke compatibility with Mastodon apps and forced clients onto a completely different API contract.
+
+### How Nodus solves it end-to-end
+
+<Tabs>
+  <TabItem label="Canonical Nodus Core">
+    Instead of modeling Mastodon's 2016 JSON as the lowest common denominator
+    and bolting extensions onto the side, `nodus-protocol` defines the
+    canonical model directly—including reactions, avatar decorations, badges,
+    `isCat`, natural media dimensions, per-image sensitivity, and SQL-backed
+    profile queries.
+  </TabItem>
+  <TabItem label="Mastodon Compatibility">
+    Existing Mastodon apps (Tusky, Mona, Ice Cubes, Phanpy, and more) talk to
+    `/api/v1/*` and `/api/v2/*` without changes. Inside `nodus-sdk`, the thin
+    `nodus-mastodon` adapter maps Mastodon instances onto the same `AppState`
+    while transparently falling back to local filtering when a server lacks SQL
+    filter parameters.
+  </TabItem>
+  <TabItem label="Misskey Compatibility">
+    The `nodus-misskey` adapter reuses `nodus-protocol::rest` to talk natively
+    to Misskey servers. On the backend, Nodus enriches remote Misskey profiles
+    with decorations, roles, badges, and `isCat` ears, and shares a single
+    backend WebSocket per remote host so multiple viewers can watch live remote
+    timelines without hammering the peer.
+  </TabItem>
+</Tabs>
+
+## Pain Point 5: Heavy Multi-Runtime Operational Footprints
+
+Running a traditional instance often means maintaining a Ruby on Rails web server, Sidekiq worker pools with large memory footprints, a separate Node.js streaming process, PostgreSQL, Redis, and cron jobs for media cleanup—each with its own dependency tree, upgrade pitfalls, and debugging tools.
+
+### How Nodus solves it end-to-end
+
+- **One language, predictable memory:** Native compiled Rust binaries built on `axum`, `tokio`, `sqlx`, and `tonic` deliver low memory usage and fast cold starts without garbage-collection pauses or dual Ruby/Node runtimes.
+- **Scale only when you need to:** Start with the single **`nodus` umbrella binary** (or the guided **`nodus-aio`** wizard) backed by PostgreSQL. When traffic grows, deploy the exact same crates as **10 specialized role images** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`).
+- **Postgres as the durable queue:** Background jobs use `FOR UPDATE SKIP LOCKED` leases inside PostgreSQL rather than requiring Kafka, RabbitMQ, or Sidekiq as a hard source of truth. Redis remains an optional coordination and pub/sub accelerator—if Redis restarts, timelines and jobs keep working.
+- **Machine-checked reliability:** Protocol specifications live in strict XML, compile into `protocol.json`, and are asserted directly in Rust tests across `server-sdk` and `nodus-backend`.
+
+<Aside type="note" title="A quick note on trade-offs">
+  Solving these five problems required real engineering choices—such as keeping
+  `nodus-backend` on Rust edition 2021 while newer crates use 2024, and
+  accepting a younger third-party plugin ecosystem than Mastodon. We unpack
+  those honestly next.
+</Aside>
+
+Next up: [2.1 Nodus vs. Mastodon, Misskey & Pleroma](../comparison/)

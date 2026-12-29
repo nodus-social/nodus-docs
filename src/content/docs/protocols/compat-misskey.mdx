@@ -1,0 +1,99 @@
+---
+title: "3.1 Misskey Native Hybrid & Live Remote Timelines"
+description: "Bridging Misskey, Sharkey, and Firefish peers that lack NSP v1 using native POST /api/users/* APIs, rich metadata import, and the single-WebSocket remote_stream.rs live timeline multiplexer."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Misskey, Sharkey, and Firefish instances publish valid ActivityPub actor documents and notes—but strip or fragment their richest metadata and omit real counts from the ActivityPub JSON-LD payload. Even worse, walking a large follower list over ActivityPub `OrderedCollection` pages requires fetching individual actor documents one by one.
+
+When a remote peer does **not** advertise [Nodus Sync Protocol v1](../nodus-sync/), Nodus checks whether its actor document identifies itself as Misskey-compatible (`_misskey_*` extension keys or a `@context` referencing Misskey). If so, Nodus seamlessly layers **Misskey Native Hybrid** APIs on top of standard ActivityPub—staying polite to the remote host while preserving full visual and data parity.
+
+```mermaid
+flowchart LR
+  ACTOR["Misskey AP Actor"] --> SHOW["/api/users/show"]
+  ACTOR --> GRAPH["/api/users/followers & following"]
+  ACTOR --> NOTES["/api/users/notes"]
+  ACTOR --> WS["wss://host/streaming"]
+  SHOW --> DB["Postgres Store"]
+  GRAPH --> DB
+  NOTES --> DB
+  WS --> SSE["Client SSE stream"]
+```
+
+## Native `POST /api/users/*` Backfill
+
+All native Misskey endpoints accept JSON `POST` bodies and return rich, self-contained user and note objects directly from the remote instance—cutting dozens or hundreds of round-trips down to a single call per page.
+
+| Native Endpoint | What Nodus Uses It For | Pagination & Limits |
+| --- | --- | --- |
+| **`POST /api/users/show`** | Counts (`followersCount`, `followingCount`, `notesCount`), bio HTML, `fields`, `emojis`, `roles` / `badgeRoles`, `avatarDecorations`, `isCat`, `onlineStatus`, `birthday`, `location`, blurhashes, `followersVisibility`, `followingVisibility`, `pinnedNotes` / `pinnedNoteIds`. | Single user lookup (cached; graceful fallback if denied). |
+| **`POST /api/users/notes`** | Backfilling public notes and replies for unfollowed profiles, carrying full reaction maps, custom emoji, and per-file sensitivity. | `untilId` cursor pagination; respects polite per-host limits. |
+| **`POST /api/users/followers`** | Complete follower user records (not bare actor URIs). | `MISSKEY_SYNC_LIMIT = 10` on synchronous cold load; `MISSKEY_PAGE_LIMIT = 100` per background page via `untilId`. |
+| **`POST /api/users/following`** | Complete following user records with the same profile parity as `users/show`. | `MISSKEY_SYNC_LIMIT = 10` cold load; `MISSKEY_PAGE_LIMIT = 100` background via `untilId`. |
+
+When a Misskey server also exposes `POST /api/users/get-skeb-status`, Nodus fetches Skeb commission status cleanly as optional metadata. If any native endpoint refuses the request (`401`, `403`, `404`), Nodus automatically falls back to standard ActivityPub `OrderedCollection` walking without surfacing an error.
+
+### Why `untilId` + 100 Full Records Matters
+
+Consider fetching a remote Misskey account with 3,000 followers:
+
+- **Over ActivityPub `OrderedCollection`:** the server downloads 250+ collection pages of bare URIs and then issues **3,000 separate signed `GET` actor lookups** (throttled to `2` concurrent with `250ms` spacing—taking over 10 minutes).
+- **Over Misskey `POST /api/users/followers`:** the server receives **100 complete user records per request**—only **30 paginated POSTs** total, spaced politely at `1.2s` per page (`~36` seconds inside one background burst!).
+
+Every imported user maps to the exact same canonical ActivityPub actor URI stored in Postgres, so ActivityPub inbox pushes and Misskey native records enrich the same row instead of creating duplicates.
+
+## Rich Metadata Parity Imported
+
+In `nodus-backend/crates/api/src/backfill/misskey.rs` (`ShownUser`), Nodus captures vendor metadata that plain ActivityPub either drops or hides behind inconsistent extensions:
+
+- **Identity & visual flair:** `avatarDecorations` (animated/positioned frames), `roles` and `badgeRoles` (with role icons and visibility flags), `isCat` (`is_cat`), `onlineStatus`, `avatarBlurhash`, and `bannerBlurhash`.
+- **Profile details:** `birthday`, `location`, `language`, `createdAt`, sanitised bio HTML, and `pinnedNotes` / `pinnedNoteIds`.
+- **Custom emoji:** full `emojis` map (`shortcode` → image URL/static URL) attached to both display names, bios, notes, and reactions.
+- **Per-image sensitivity:** each media attachment preserves its own `sensitive` flag instead of collapsing everything into a single post-level boolean.
+- **Reactions & reaction media:** emoji reaction counts and referenced custom emoji URLs hydrate accurately so Misskey reaction palettes render identically on Nodus.
+- **Collection privacy flags:** `followersVisibility` and `followingVisibility` are recorded faithfully so Nodus respects hidden follower/following lists without retrying blocked endpoints (see [3.3 Peer Negotiation & Cross-Protocol Coexistence](../advanced-federation/)).
+
+## Single-WebSocket Live Remote Timelines (`remote_stream.rs`)
+
+Users on Nodus can browse live `local`, `hybrid` (`social`), and `global` timelines from remote Misskey servers. Opening one outbound WebSocket per viewer would overwhelm remote hosts quickly. Instead, `nodus-backend/crates/api/src/remote_stream.rs` runs a **per-host single-WebSocket multiplexer**:
+
+| Parameter | Default Value | Purpose |
+| --- | --- | --- |
+| Outbound socket | `wss://{host}/streaming` | At most **1** shared WebSocket per remote host regardless of viewer count. |
+| `DEFAULT_MAX_HOSTS` | `32` | Upper bound on concurrently active remote host sockets. |
+| `DEFAULT_IDLE_GRACE_SECS` | `20` | Closes the remote socket cleanly 20 s after the last viewer disconnects. |
+| `SEED_MIN_INTERVAL` | `15s` | Minimum interval between REST timeline seeds (`/api/notes/{local,hybrid,global}-timeline`). |
+| `BROADCAST_CAPACITY` | `256` | Internal fan-out ring buffer per host. |
+| `PING_INTERVAL` / `KEEPALIVE_INTERVAL` | `30s` / `15s` | Keeps idle sockets healthy and client SSE streams alive. |
+| `BACKOFF_STEPS_SECS` | `[2, 4, 8, 16, 32, 60]` | Bounded reconnect backoff on socket drop or error. |
+| `DEFAULT_PAGE_LIMIT` / `MAX_PAGE_LIMIT` | `20` / `40` | REST seed page bounds. |
+
+### DB Persistence & Live `event: delete` Forwarding
+
+Incoming public notes from `localTimeline`, `hybridTimeline`, and `globalTimeline` channels are ingested straight into Postgres (bounded by `NOTE_INGEST_BUDGET = 3s`) under their canonical ActivityPub URIs—so opening a live post, replying, or boosting it later finds the row already cached.
+
+Simultaneously, `remote_stream.rs` listens for both Misskey deletion wire shapes:
+
+- **`noteUpdated`** with `body.type == "deleted"`, and
+- **`channel`** messages with `body.type == "noteDeleted"`.
+
+```json
+// Shape 1: noteUpdated/deleted
+{ "type": "noteUpdated", "body": { "id": "9abc1234", "type": "deleted" } }
+
+// Shape 2: channel/noteDeleted
+{ "type": "channel", "body": { "id": "localTimeline", "type": "noteDeleted", "body": "9abc1234" } }
+```
+
+When either arrives, Nodus deletes the cached remote row from Postgres and broadcasts an SSE **`event: delete`** frame carrying `status_id` to every watching client, while new/edited posts stream as `event: update` (or initial `event: status`). Viewers watching the same remote timeline see deletions disappear in real time without polling.
+
+<Aside type="caution" title="Why NSP v1 still beats Misskey Hybrid">
+  Misskey Native Hybrid solves metadata richness and live public timelines today, **without** any protocol changes on the Misskey side. However, it still relies on vendor-specific endpoints, lacks SHA-256 delta reconciliation, cannot globally coalesce interactions across peers, and cannot suppress redundant ActivityPub pushes. Whenever a peer advertises NSP v1, Nodus prefers NSP automatically.
+</Aside>
+
+For Mastodon, Pleroma, Akkoma, and Misskey instances that refuse native API calls, Nodus drops cleanly to its polite ActivityPub backfill and delete-reconciliation engine—covered next in **3.2**.
+
+---
+
+**Next:** [3.2 Mastodon Backfill, Delete Reconciliation & Politeness →](../compat-mastodon/)

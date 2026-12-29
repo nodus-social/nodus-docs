@@ -1,0 +1,95 @@
+---
+title: 3.3 Security & Abuse Hardening
+description: Harden Nodus with trusted proxy IP extraction, session IP anomaly quarantine, authorized fetch, SSRF private-range blocking, rate limits, and NSP allowlists.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Nodus ships with secure defaults across ingress, authentication, federation, and Nodus Sync Protocol v1 (`nodus.sync.v1`). This chapter documents each control, the invariant it protects, and how to tune it without breaking federation or SSR.
+
+## 1. Trusted Reverse-Proxy IP Extraction (`NODUS_TRUSTED_PROXIES`)
+
+Every HTTP listener reads `NODUS_TRUSTED_PROXIES` once at startup. When unset or empty, the TCP peer address is used directly and `X-Forwarded-For` is **ignored**.
+
+When the socket peer matches a CIDR in `NODUS_TRUSTED_PROXIES`, Nodus takes the rightmost `X-Forwarded-For` hop appended by that trusted proxy. That single resolved IP feeds:
+
+- Anonymous inbound rate-limit buckets (`crates/api/src/ratelimit`).
+- `ip_block` enforcement.
+- Privacy-preserving login novelty analysis (`crates/auth/src/security.rs`).
+
+<Aside type="caution" title="INV-HOST-02 — Never trust client subnets">
+  Listing a broad subnet (such as `0.0.0.0/0` or a LAN client VLAN) allows callers to spoof any source IP, bypassing both `ip_block` and rate limits. List only your reverse proxy's IP or `/32` CIDR (for example, `10.0.1.2/32`).
+</Aside>
+
+## 2. Privacy-Preserving Session IP Profiling & Quarantine
+
+Implemented in `crates/auth/src/security.rs` (`0088_session_security.sql`), Nodus protects accounts against credential stuffing and stolen cookies **without storing raw full IP histories**:
+
+- Only truncated network prefixes (`/24` for IPv4, `/48` for IPv6) and coarse device families (e.g. `"Firefox on Linux"`) are persisted in `account_known_network`.
+- Known network records expire automatically after `90` days (`KNOWN_NETWORK_RETENTION_DAYS`).
+- Login classification:
+  - **First sign-in:** seeds the baseline silently.
+  - **Known prefix + known device:** quiet.
+  - **New network or new device alone:** notifies the user without quarantining.
+  - **Rapid network jump** (different prefix active within `10` minutes, `RAPID_JUMP_MINUTES`) **or unseen network + unseen device:** notifies the user and **quarantines** the session when 2FA was not used.
+- A quarantined session cannot revoke other active sessions for `24` hours (`SUSPICIOUS_QUARANTINE_HOURS`) unless verified by the account owner.
+
+## 3. Authorized Fetch / Secure Mode (`NODUS_AUTHORIZED_FETCH=true`)
+
+Enabling `NODUS_AUTHORIZED_FETCH=true` on `api` requires an RSA-SHA256 HTTP Signature (covering at least `(request-target)` and `date`, within a 1-hour clock window) on `GET`/`HEAD` requests targeting ActivityPub documents (`/actor`, `/users/*`, `/objects/*`, `/statuses/*`) or requests negotiating `application/activity+json` / `application/ld+json`.
+
+Intentionally exempt paths keep federation and clients working:
+
+- `/.well-known/*` — WebFinger discovery must precede key lookup.
+- `/api/*` — Client API uses OAuth bearer tokens and scopes.
+- `/media/*` — Served by `nodus-media` as immutable blobs.
+- `POST /inbox` — Uses its own signature and replay verification.
+- Valid locally issued `Authorization: Bearer <token>` requests.
+
+<Aside type="note" title="Self-testing caveat with authorized fetch">
+  The verifier looks up remote actor keys via outbound HTTP. Signing a local smoke-test request using the instance actor key (`/actor#main-key`) fails if the container cannot fetch its own public URL; test signed reads with a local user actor key (`/users/<name>#main-key`) instead.
+</Aside>
+
+## 4. Outbound SSRF Private-Range Blocking
+
+Outbound ActivityPub fetches and link-preview refreshes resolve DNS once, validate the target IP, and pin the connection to the validated address so DNS rebinding cannot pivot to internal services. Both `is_disallowed_ipv4` and `is_disallowed_ipv6` in `crates/api/src/activitypub.rs` block:
+
+- **IPv4:** loopback (`127.0.0.0/8`), RFC1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`), unspecified (`0.0.0.0/8`), CGNAT (`100.64.0.0/10`), documentation/benchmark ranges (`192.0.0.0/24`, `192.0.2.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`), multicast, broadcast, and reserved (`240.0.0.0/4`).
+- **IPv6:** loopback (`::1`), unspecified (`::`), multicast, ULA (`fc00::/7`), link-local (`fe80::/10`), documentation (`2001:db8::/32`), discard (`0100::/64`), and IPv4-mapped / NAT64 (`64:ff9b::/96`) wrappers around any disallowed IPv4 address.
+
+Only explicit hostnames listed in `NODUS_ALLOW_PRIVATE_HOSTS` bypass the private-range check (useful for multi-instance private labs). Only hostnames listed in `NODUS_ALLOW_INSECURE_PEERS` allow plain `http://` instead of `https://`. Leave **both empty** on public production instances.
+
+## 5. Inbound Rate Limits & Outbound Fetch Budgets
+
+To prevent anonymous crawlers from triggering unbounded remote fetches, `api` enforces two process-local guards:
+
+- **Inbound limiter** covers `/api/v1/search`, `/api/v2/search`, `/api/v1/accounts/lookup`, `/api/v1/accounts/{id}` (and `statuses`/`followers`/`following`), `/api/v1/statuses/{id}` (and `context`), and `/api/v1/pages/{profile,status}/{id}`. Allowed responses carry `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; refused requests return `429` with `Retry-After` and write a best-effort row to `admin_alert`. `resolve=true` search additionally requires authentication and `read:search` scope.
+- **Outbound fetch budget** caps request-triggered enrichment, actor resolution, backfill, Misskey API reads, and link previews (`NODUS_OUTBOUND_CONCURRENCY=8`, `60 RPM` per host, `240 RPM` global). Inbox delivery and signature checks bypass this guard so a crawler cannot starve real federation. When exhausted, reads degrade cleanly to stored rows without returning `500`/`502`/`503`.
+- **Internal SSR lane:** Peers in `NODUS_INTERNAL_SOURCES` (default `127.0.0.1/32,::1/128`) receive the separate `600 RPM` / `100` burst bucket so SSR traffic never collides with anonymous visitors.
+
+Remember that with `N` `api` replicas, effective fleet capacity is `N×` the per-process values. Pair these guards with an edge limit on `/api/v{1,2}/search?resolve=true` if you run multiple replicas.
+
+## 6. Nodus Sync Protocol v1 Privacy & Allowlist Policy
+
+```mermaid
+flowchart TD
+  Peer["Remote Peer"] -->|"Lease Request (instance_public)"| SyncP["sync-provider :3010"]
+  SyncP --> Policy{"NODUS_SYNC_FULL_POLICY"}
+  Policy -->|"allowlist + match"| Filter["Public Origin Filter Only"]
+  Policy -->|"disabled or unlisted"| Reject["403 Forbidden"]
+  Filter -->|"INV-SYNC-01 / INV-SYNC-02"| Out["sync_event / snapshot / fetch"]
+```
+
+- **Default allowlist (`INV-SYNC-02`):** `NODUS_SYNC_FULL_POLICY` defaults to `allowlist` with an empty `NODUS_SYNC_FULL_ALLOWLIST`, meaning **no peer** can open an `instance_public` full-sync lease until you explicitly list its domain (e.g. `NODUS_SYNC_FULL_ALLOWLIST=peer-a.example,peer-b.example`).
+- **Non-public isolation (`INV-SYNC-01`):** Followers-only (`private`), direct (`direct`), unlisted non-public data, private groups, and non-public account records are **never** emitted into `sync_event`, `/snapshot`, `/reconcile/*`, or `/fetch`. Outbound AP push suppression only applies to public `Create`/`Update`/`Delete` scopes covered by an active lease; control and non-public activities always stay on ActivityPub.
+
+## 7. Quick Security Checklist
+
+- [ ] `NODUS_TRUSTED_PROXIES` matches only your reverse proxy IP/CIDR.
+- [ ] `NODUS_ALLOW_PRIVATE_HOSTS` and `NODUS_ALLOW_INSECURE_PEERS` are empty in production.
+- [ ] `NODUS_AUTHORIZED_FETCH=true` is enabled if you want signed-only ActivityPub reads.
+- [ ] `NODUS_SYNC_FULL_POLICY=allowlist` with explicit approved peer domains only.
+- [ ] `nodus-aio-master` port `8080`, Postgres `5432`, Valkey `6379`, and gRPC ports are unreachable from the internet.
+- [ ] `401`/`403`/`429` rejections are reviewed periodically via `GET /api/v1/admin/alerts`.
+
+**Next:** [4.1 Upgrades, Migrations & Atomic SSR Swaps →](../operations/)

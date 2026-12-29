@@ -1,19 +1,83 @@
 ---
-title: Protocols Overview
-description: How Nodus layers ActivityPub, Misskey hybrid federation, and Nodus Sync Protocol v1 (nodus.sync.v1).
+title: "1.1 The Protocol Story"
+description: "How Nodus layers ActivityPub, Nodus Sync Protocol v1, compatibility bridges, and machine-checked XML wire contracts."
 ---
 
-Nodus approaches federation in three progressive layers:
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
 
-1. **[ActivityPub Baseline](./activitypub/)** — standard Fediverse interoperability (WebFinger, NodeInfo 2.0, RSA-SHA256 HTTP Signatures, Authorized Fetch, polls, quotes, moves, tombstones).
-2. **[Advanced Federation & Misskey Hybrid](./advanced-federation/)** — polite native API backfill, single-WebSocket live remote timelines, outbox delete reconciliation, and rich metadata parity (decorations, roles, reactions, `isCat`).
-3. **[Nodus Sync Protocol v1 (`nodus.sync.v1`)](./nodus-sync/)** — interactive, HTTP/3-friendly scoped federation with stateless SHA-256 reconciliation (`dedup`) and serialize-once live SSE/WS streaming (`stream`), backed by machine-checked XML contracts under `spec/`.
+Federated social software sits on a tension that push-only protocols cannot solve alone. Every server must stay interoperable with the existing Fediverse—Mastodon, Misskey, Sharkey, Pleroma, Akkoma, and custom ActivityPub daemons—while also delivering fast, consistent, privacy-safe timelines, accurate unfollowed profiles, reliable deletes, and low-overhead instance peering.
 
-## Generated XML Reference
+Book 3 tells Nodus's protocol story in four sequential chapters. Rather than jumping straight into wire tables, it starts with what standard ActivityPub already does well, pinpoints where push-only delivery breaks down, introduces **Nodus Sync Protocol v1 (`nodus.sync.v1`)** as the purpose-built interactive layer, explains how Nodus bridges peers that do not speak NSP yet, and hands off to the generated XML wire specifications.
 
-- [Shared Types](./reference/shared-types/)
-- [Dedup Contract (Level 1)](./reference/sync-dedup/)
-- [Stream Contract (Level 2)](./reference/sync-stream/)
-- [Dedup Exchanges](./reference/dedup-exchange/)
-- [Stream & Lease Exchanges](./reference/stream-exchange/)
-- [Invariant Verification Matrix](./reference/invariants/)
+```mermaid
+flowchart LR
+  AP["1. ActivityPub Baseline"] --> GAP["Push-Only Limits"]
+  GAP --> NSP["2. Nodus Sync v1"]
+  NSP --> BRIDGE["3. Misskey & Mastodon"]
+  BRIDGE --> XML["4. XML Wire Contracts"]
+```
+
+## The Four Chapters
+
+<CardGrid>
+  <Card title="Chapter 1 — ActivityPub Foundations" icon="document">
+    Discovery (WebFinger, NodeInfo 2.0), `Person` and `Service` actors, draft-cavage RSA-2048 HTTP Signatures, Authorized Fetch, four-visibility addressing, delivery retries, and the five concrete limits of push-only federation.
+  </Card>
+  <Card title="Chapter 2 — Nodus Sync Protocol v1" icon="rocket">
+    `nodus.sync.v1` layered directly onto ActivityPub over HTTP/3 (QUIC), HTTP/2 SSE, and WebSocket upgrade: stateless Level 1 `dedup` reconciliation, stateful Level 2 `stream` fan-out, leases, gap recovery, full sync, and AP deduplication.
+  </Card>
+  <Card title="Chapter 3 — Compatibility Bridges" icon="puzzle">
+    How Nodus keeps non-NSP peers accurate and fresh: Misskey native `users/*` APIs and live single-WebSocket remote timelines, Mastodon `OrderedCollection` backfill, outbox/thread delete reconciliation, polite rate budgets, and per-host negotiation.
+  </Card>
+  <Card title="Chapter 4 — XML Wire Contracts" icon="approve-check">
+    Machine-checked definitions generated from `spec/` into `./reference/`, linking shared DTOs, Level 1 and Level 2 interfaces, exchange rules, and every verified `INV-*` invariant enforced by CI.
+  </Card>
+</CardGrid>
+
+## One Identity Space, Progressive Capability
+
+Every layer in this book shares a single design constraint: **never mint parallel entity identifiers**. A post authored by Alice on `a.example` has one canonical ActivityPub HTTPS URI (for example, `https://a.example/statuses/01jxyz...`) whether it arrives via:
+
+- a signed ActivityPub `Create(Note)` pushed to `/inbox`,
+- a Misskey native `POST /api/users/notes` backfill page or `wss://a.example/streaming` frame,
+- a Mastodon `OrderedCollection` outbox walk, or
+- an NSP v1 `DeltaEvent` over HTTP/3 SSE or WebSocket upgrade.
+
+Because identity converges in the same Postgres store, Nodus never has to choose between Fediverse compatibility and modern synchronization semantics. It uses the strongest protocol each peer supports and falls back gracefully down the ladder.
+
+| Layer | Transport | Best For | Fallback When Unavailable |
+| --- | --- | --- | --- |
+| **NSP v1 Level 2 (`stream`)** | HTTP/3 (QUIC) / H2 SSE or WS | Cooperating Nodus peers, live public sync, instant edits & deletes | NSP v1 Level 1 (`dedup`) |
+| **NSP v1 Level 1 (`dedup`)** | Signed HTTPS `POST` | Eventless catch-up without leases or a 7-day event log | Misskey Native Hybrid or Polite AP |
+| **Misskey Native Hybrid** | Signed/unsigned REST + shared WS | Misskey, Sharkey, and Firefish peers rich in vendor metadata | Polite ActivityPub Backfill |
+| **Polite ActivityPub Backfill** | Signed `GET` on `OrderedCollection` | Mastodon, Pleroma, Akkoma, and generic AP servers | Baseline AP Push |
+| **Baseline ActivityPub Push** | Signed `POST /inbox` | Universal Fediverse interoperability and all control activities | None (floor protocol) |
+
+## How to Read This Book
+
+- **Building interoperability or debugging signature failures?** Start with [1.2 Discovery, Actors & HTTP Signatures](./activitypub/) and [1.3 Activities, Addressing & Delivery Guarantees](./activitypub-objects/).
+- **Evaluating why Nodus invented a new sync protocol?** Read [1.4 Where Push-Only ActivityPub Falls Short](./activitypub-limits/) and then continue straight through Chapter 2 ([2.1 Overview, Discovery & HTTP/3 Transport](./nodus-sync/) through [2.4 Full Instance Sync & ActivityPub Deduplication](./nodus-sync-full-sync-and-ap-dedup/)).
+- **Operating against Mastodon or Misskey instances?** Read Chapter 3 ([3.1 Misskey Native Hybrid & Live Remote Timelines](./compat-misskey/), [3.2 Mastodon Backfill, Delete Reconciliation & Politeness](./compat-mastodon/), and [3.3 Peer Negotiation & Cross-Protocol Coexistence](./advanced-federation/)).
+- **Implementing a compatible NSP v1 peer or verifying CI rules?** Jump to Chapter 4's machine-generated reference pages starting at [Shared Types](./reference/shared-types/) and the [Invariant Verification Matrix](./reference/invariants/).
+
+<Aside type="tip" title="Companion books">
+  Protocol mechanics live here; container topology, env vars, and reverse-proxy routing live in [Server Hosting](../hosting/), while Rust crate boundaries and SQL tables live in [Backend Development](../backend/services/).
+</Aside>
+
+## Key Invariants Introduced in This Book
+
+Every mandatory rule cited across Chapters 1–3 maps to a verified entry in the generated [Invariant Verification Matrix](./reference/invariants/):
+
+| Invariant | Scope | Core Guarantee |
+| --- | --- | --- |
+| `INV-AP-01` | ActivityPub | Digest and clock-skew checks run **before** remote key lookup and signature verification. |
+| `INV-AP-02` | ActivityPub | Control activities and non-public posts **always** stay on ActivityPub. |
+| `INV-SYNC-01` | NSP v1 | All sync surfaces (`sync_event`, `/snapshot`, `/reconcile/*`, `/fetch`) expose **public-only** data. |
+| `INV-SYNC-02` | NSP v1 | `instance_public` defaults to `origin_only: true` and `full_sync_policy: "allowlist"`. |
+| `INV-SYNC-03` | NSP v1 | Log-floor compaction advances monotonically via `GREATEST(log_floor_seq, cutoff_seq)`. |
+| `INV-FED-01` | Backfill | Background walks are serialized per host with polite spacing and clamped `Retry-After` cooldowns. |
+| `INV-FED-02` | Backfill | Graph diff-stopping is forbidden until `account_graph_backfill.completed_at IS NOT NULL`. |
+
+---
+
+**Next:** [1.2 Discovery, Actors & HTTP Signatures →](./activitypub/)

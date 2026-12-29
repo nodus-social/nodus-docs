@@ -1,0 +1,96 @@
+---
+title: 2.3 Outbound Delivery Queue & Retention Pruning
+description: Transactional federation_delivery queueing, block/pause filtering, ap_scope_for_activity and fail-open suppress_ap_push, and hourly crates/prune sweeps.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Outbound federation and data retention share one design philosophy: **never let a slow peer or an expired table stall a user request**. Mutations persist their obligations in Postgres, workers execute retries and sweeps asynchronously, and cleanup runs on bounded hourly passes.
+
+## Outbound Delivery Queue (`crates/store/src/delivery.rs`)
+
+Delivering an ActivityPub activity is always a two-step process:
+
+1. **Enqueue inside the database** (in the same transaction as the originating mutation where possible).
+2. **Send asynchronously from the worker**, using exponential backoff so a remote outage cannot fail a local post.
+
+```mermaid
+flowchart TD
+  ACT["ActivityPub Activity"]
+  BLK["Drop blocked & paused hosts"]
+  SUS["Drop suspended actors (unless Block/Undo)"]
+  NSP["ap_scope_for_activity + suppress_ap_push"]
+  Q["INSERT INTO federation_delivery (ON CONFLICT DO NOTHING)"]
+  WRK["Worker sends with HTTP Signatures"]
+
+  ACT --> BLK
+  BLK --> SUS
+  SUS --> NSP
+  NSP --> Q
+  Q --> WRK
+```
+
+### Retry & Backoff Constants
+
+| Constant | Value | Behaviour |
+| --- | --- | --- |
+| `MAX_ATTEMPTS` | `8` | Stops automatic retries for operator inspection after 8 failures |
+| `RETRY_BASE_SECS` | `30` | First retry waits 30 seconds |
+| `RETRY_CAP_SECS` | `3_600` | Exponential backoff (`30 * 2^attempts`) caps at 1 hour |
+| `ACTOR_UPDATE_WINDOW_SECS` | `60` | Coalesces bursts of profile edits into one pending actor `Update` |
+
+### Filtering Before Queue Insertion
+
+`enqueue_with` filters inboxes **before** writing rows to `federation_delivery` so workers never burn retries on known-dead or disallowed destinations:
+
+- **Instance blocks (`blocks::blocked_hosts`):** Hosts whose actors blocked this instance are dropped immediately.
+- **Temporary domain pauses (`pauses::active_domains`):** Time-bounded pauses stop new deliveries without announcing a permanent block to the peer.
+- **Remote moderation suspensions (`remote_moderation::suspended_inboxes`):** Suspended actors are skipped, except when called through `enqueue_ignoring_suspension` for `Block` and `Undo(Block)` activities that must still reach the peer.
+- **Domain block list on actor updates:** `enqueue_actor_update` additionally drops hosts present in `instance_block` with `severity IN ('suspend', 'silence')` and folds multiple saves inside 60 seconds by reusing the pending `activity_id`.
+
+Queue inserts use `UNNEST(...)` paired with `ON CONFLICT (inbox_url, activity_id) DO NOTHING`, making duplicate enqueue calls harmless.
+
+## AP ↔ NSP Push Deduplication
+
+When a peer holds an active Nodus Sync Protocol v1 lease with `suppress_ap_push = true`, sending the same public post, edit, or delete over both ActivityPub and NSP wastes bandwidth and doubles ingestion work.
+
+`ap_scope_for_activity(activity)` determines which outbound activities are eligible for suppression:
+
+| Activity Type | Object Type | Public (`to`/`cc` has `as:Public`)? | Mapped `SyncScope` | Eligible for Suppression? |
+| --- | --- | --- | --- | --- |
+| `Create` / `Update` | `Note` / `Question` | Yes | `SyncScope::Statuses` | Yes |
+| `Update` | `Person` / `Service` / `Application` / `Organization` / `Group` | Yes | `SyncScope::Profiles` | Yes |
+| `Delete` | Any | Yes | `SyncScope::Deletes` | Yes |
+| `Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo` | Any | Either | `None` | **Never** (stays on AP) |
+| Any non-public activity (DM, followers-only) | Any | No | `None` | **Never** (stays on AP) |
+
+`drop_suppressed_ap_inboxes` then calls `sync::suppressed_ap_hosts(pool, scope, actor_uri)` and removes only matching peer hosts covered by an active lease:
+
+<Aside type="caution" title="Fail-Open Guarantee">
+  If querying `sync::suppressed_ap_hosts` fails due to a transient database error, `drop_suppressed_ap_inboxes` logs a warning and **returns the unfiltered inbox list**. An NSP lookup error must never drop an outbound ActivityPub delivery.
+</Aside>
+
+Separately, outbound public ActivityPub objects are tagged with `_nodus_sync_version`, which lets receiving instances reject stale updates when an older AP activity arrives after a newer NSP event.
+
+## Retention & Pruning (`crates/prune/src/run.rs`)
+
+`nodus-prune` is a library-plus-thin-binary worker that runs an hourly sweep (`TICK = 3600s`) and also listens on its gRPC `Control` endpoint so operators can trigger an immediate `"prune"` pass (`TriggerRequest { work: "prune" }`).
+
+Each sweep executes five independent, idempotent passes:
+
+1. **Media retention (`runtime::prune_media`):** Deletes untouched original uploads past the 24-hour grace window unless the author opted into `lossless`, and cleans stale variants according to layer policy (`preview` kept with status, `compressed` 24–72 h on-demand, `lossless` retained).
+2. **Account tombstones (`accounts::purge_due(pool, 100)`):** Erases due account tombstones in batches of 100, scrubbing profile fields including `emojis` and `roles`.
+3. **Link previews (`link_previews::prune`):** Evicts cached URL previews past the 7-day relevance window and removes preview rows attached to soft-deleted statuses.
+4. **Unreferenced cached remote statuses (`statuses::prune_unreferenced_remote`):** Removes unreferenced cached remote posts older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`; `0` disables), capped at `REMOTE_STATUS_PRUNE_BATCH = 500` rows per hourly tick to keep locks brief.
+5. **NSP v1 event log & lease compaction (`sync::compact_expired`):** Deletes `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` (default `604_800` / 7 days, minimum floor `3_600`), cleans expired leases, and **atomically advances `sync_meta.log_floor_seq`**.
+
+| Environment Variable | Default | Minimum / Special | Effect |
+| --- | --- | --- | --- |
+| `NODUS_REMOTE_STATUS_RETENTION_DAYS` | `14` | `0` disables | Age threshold for unreferenced cached remote statuses |
+| `NODUS_SYNC_EVENT_RETENTION_SECS` | `604800` (7 d) | `>= 3600` (1 h) | Retention window for `sync_event` before compaction |
+
+<Aside type="note" title="Why log_floor_seq Matters">
+  Advancing `sync_meta.log_floor_seq` in the same transaction that deletes expired `sync_event` rows guarantees that any listener reconnecting with an older cursor immediately receives HTTP `410 cursor_expired` with exact `log_floor_seq` and `log_head_seq` bounds, triggering clean Level 1 SHA-256 reconciliation instead of silently missing deletes.
+</Aside>
+
+Next: [3.1 Sync Provider, Sync Listener & Contract Tests](../services/).

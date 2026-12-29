@@ -1,0 +1,86 @@
+---
+title: 2.2 Schema Evolution & Key Tables
+description: Forward-only SQLx migration history 0001–0097, notable migrations 0086–0097, boost graph, avatar decorations, social features, and the six NSP v1 tables.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+`nodus-backend` keeps a single, forward-only directory of numbered SQLx migrations in `crates/store/migrations/`, running from `0001` through `0097_nodus_sync_protocol.sql`.
+
+## Safe Migration Rules
+
+Because rollouts apply migrations **before** new pods start while previous-release workers are still serving traffic, every migration must obey four rules:
+
+1. **Forward-only and numbered sequentially.** Never edit an already-shipped migration file; add the next numbered `.sql` file instead.
+2. **Additive within a release.** Add nullable columns, defaults, or new tables in release N; backfill data; only drop obsolete columns in a later release (N+1) once no running binary reads them.
+3. **Idempotent guards where practical.** Use `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, and `ADD COLUMN IF NOT EXISTS` for clean re-application and recovery.
+4. **Keep `remote_*` counts nullable.** On `account`, `NULL` for `remote_followers_count`, `remote_following_count`, or `remote_statuses_count` means the peer has not published a count — **not** `0`. DTOs prefer `remote_*` when present and fall back to the locally stored count otherwise.
+
+## Core Domain Tables
+
+The foundation of the schema models Mastodon-compatible entities plus federation state:
+
+- **`account`:** Local (`domain IS NULL`) and remote actors, profile fields, custom `emojis` jsonb, `roles` jsonb, keys, inboxes, tombstones (`suspended_at`, `deleted_at`), `remote_*` backfill state, and lossless media preference flags.
+- **`follow`:** Directed follow graph (`account_id`, `target_account_id`, `state`, `uri`, `reblogs`, `notify`).
+- **`status`, `status_mention`, `status_tag`:** Local and remote posts with visibility, reply linkage, `reblog_of_id`, soft-delete tombstone (`deleted_at`), `quarantined_at`, and cached counters.
+- **`media_attachment` & `media_variant`:** Content-addressed blobs across three layers (`preview`, `compressed`, `lossless`) plus async `processing_state`, `processing_progress`, and `blurhash`.
+- **`timeline_entry`:** Materialised `(account_id, status_id, kind)` index for `home` and `list` timelines.
+- **`favourite`, `bookmark`, `notification`:** Per-user engagement and notification rows.
+- **`oauth_app`, `oauth_token`, `auth_session`, `oauth_code`:** OAuth 2.1 clients, tokens, sessions, and authorization codes.
+- **`job` & `federation_delivery`:** Transactional Postgres queues for local background jobs and outbound ActivityPub delivery.
+
+## Notable Recent Migrations (`0068`–`0097`)
+
+Recent migrations expanded Nodus far beyond baseline Mastodon compatibility:
+
+| Migration File | Summary |
+| --- | --- |
+| `0075_remote_backfill.sql` | Remote profile actor/outbox backfill bookkeeping. |
+| `0077_remote_thread_backfill.sql` | Thread ancestor and reply crawl timestamps. |
+| `0078_status_remote_counts.sql` | Origin-reported reply/boost/favourite counts for remote posts. |
+| `0079_account_emojis.sql` | Actor-published custom emoji metadata (`emojis` jsonb). |
+| `0080_status_quote.sql` | Quote-post linkage. |
+| `0081_status_remote_reactions.sql` | Remote emoji reaction counts. |
+| `0082_account_roles.sql` | Profile roles and badges (`roles` jsonb). |
+| `0083_link_previews.sql` | Status link-preview rows and 7-day URL cache. |
+| `0084_status_reaction_emojis.sql` | Custom emoji definitions attached to status reactions. |
+| `0085_home_timeline_backfill.sql` | Home timeline backfill tracking. |
+| `0086_invites_and_oidc.sql` | `invites` table (codes, `max_uses`, `uses`, `expires_at`) and `oidc_identities` bindings (`issuer`, `subject`, `account_id`, `email`). |
+| `0087_translations.sql` | Prunable `translations` cache keyed by `(content_hash, target_lang)` with `last_accessed_at`. |
+| `0088_session_security.sql` | `account_known_network` (`/24` or `/48` prefix + `device_family`) and `suspicious` / `suspicious_reason` / `verified_at` columns on `auth_session`, `oauth_code`, and `oauth_token`. |
+| `0089_account_graph_backfill.sql` | `account_graph_backfill` storing `(account_id, kind)` with `next_cursor` and `completed_at` (`kind IN ('followers', 'following')`). |
+| `0090_status_pinning.sql` | Pinned status timestamps (`pinned_at`). |
+| `0091_account_profile_details.sql` | Extended profile details. |
+| `0092_status_place_event_attendance.sql` | Place metadata and event attendance support. |
+| `0093_feed_groups.sql` | Public and private `feed_group` spaces and member roles. |
+| `0094_status_boost_graph.sql` | Native `status_boost` edge table + `status_boost_backfill` cursor state. |
+| `0095_account_avatar_decorations.sql` | `avatar_decorations` jsonb column on `account`. |
+| `0096_account_social_features.sql` | Visibility controls (`followers_visibility`, `following_visibility`), `is_cat`, `online_status`, `online_status_visibility`, `last_active_at`, and `custom_emoji.owner_account_id`. |
+| `0097_nodus_sync_protocol.sql` | The six Nodus Sync Protocol v1 (`nodus.sync.v1`) tables (detailed below). |
+
+### Highlight: Native Boost Graph (`0094_status_boost_graph.sql`)
+
+Historically, knowing who boosted a post meant querying synthesized wrapper `status` rows (`reblog_of_id`). `0094_status_boost_graph.sql` introduces a first-class **`status_boost`** edge table keyed by `(status_id, account_id)` with optional `boost_status_id`, `activity_uri`, and `local` flags, plus **`status_boost_backfill`** (`next_cursor`, `completed_at`) so remote boost walks resume cleanly across restarts. Existing non-deleted reblog rows are backfilled idempotently with `ON CONFLICT (status_id, account_id) DO NOTHING`.
+
+### Highlight: Avatar Decorations & Social Features (`0095`–`0096`)
+
+`0095_account_avatar_decorations.sql` adds `avatar_decorations JSONB NOT NULL DEFAULT '[]'::jsonb` to `account`. `0096_account_social_features.sql` adds `followers_visibility`, `following_visibility`, `is_cat`, `online_status`, `online_status_visibility`, `last_active_at`, and links account-owned custom emoji via `custom_emoji.owner_account_id` with a partial index (`WHERE owner_account_id IS NOT NULL`).
+
+## The Six NSP v1 Tables (`0097_nodus_sync_protocol.sql`)
+
+Nodus Sync Protocol v1 (`nodus.sync.v1`) separates **provider** state from **listener** state across six tables:
+
+| Table | Role | Key Columns & Purpose |
+| --- | --- | --- |
+| `sync_meta` | Provider | Singleton row (`id = 1 CHECK (id = 1)`) holding monotonic `log_floor_seq`, advanced atomically when `sync_event` compacts so `410 cursor_expired` responses stay exact. |
+| `sync_entity_version` | Provider | Authoritative per-entity `(entity_kind, entity_uri)` monotonic `version`, `actor_uri`, `origin_host`, and `tombstoned` flag. |
+| `sync_event` | Provider | Append-only mutation log (`seq BIGSERIAL`, `occurred_at`, `scope`, `op`, `entity_kind`, `entity_uri`, `actor_uri`, `origin_host`, `version`, `payload jsonb`), retained for 7 days by default. |
+| `sync_lease` | Provider | Active peer leases (`id`, `peer_domain`, `granted_scopes`, `filter jsonb`, `batch_window_ms`, `suppress_ap_push`, `cursor_seq`, `expires_at`, `revoked_at`). Partial index on active `suppress_ap_push = true` leases accelerates outbound AP dedup. |
+| `sync_subscription` | Listener | Peer subscription state keyed by `peer_domain` (`base_url`, `conformance`, `lease_id`, `granted_scopes`, `filter`, `suppress_ap_push`, `last_applied_seq`, `lease_expires_at`, `last_synced_at`, `last_reconciled_at`, `status`, `last_error`). |
+| `sync_remote_version` | Listener | Remote version and tombstone ledger keyed by `(peer_domain, entity_kind, entity_uri)` for idempotent deduplication and Level 1 SHA-256 bucket reconciliation. |
+
+<Aside type="caution" title="Privacy Invariant on NSP Tables">
+  Queries feeding `sync_event`, `/snapshot`, `/reconcile/*`, and `/fetch` in `crates/store/src/sync.rs` **must** enforce `s.visibility = 'public'`, `s.deleted_at IS NULL`, and either no group or a `public` `feed_group`. Direct messages, followers-only posts, private groups, notifications, bookmarks, and moderation state must never enter NSP tables.
+</Aside>
+
+Next: [2.3 Outbound Delivery Queue & Retention Pruning](../delivery-and-pruning/).

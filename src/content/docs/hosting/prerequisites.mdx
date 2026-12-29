@@ -1,0 +1,126 @@
+---
+title: 1.2 DNS, TLS, Postgres & Keys
+description: Prepare DNS records, firewall ports for HTTP/3 QUIC, PostgreSQL 15+ extensions, optional Valkey and LibreTranslate services, and federation RSA keys.
+---
+
+import { Steps, Aside } from "@astrojs/starlight/components";
+
+Before starting any Nodus container or binary, prepare the external prerequisites: DNS pointing to your edge proxy, firewall ports open for HTTPS and HTTP/3, a PostgreSQL 15+ database with required extensions, and cryptographic keys for ActivityPub signatures and background sync token sealing.
+
+## 1. DNS Records & Firewall Ports
+
+Point your instance domain (referred to in this book as `nodus.example`) at the public IP address of your reverse proxy (Caddy):
+
+| Record | Name | Value | Purpose |
+| --- | --- | --- | --- |
+| `A` | `nodus.example` | `<public-ipv4>` | Primary IPv4 ingress for clients and federation peers |
+| `AAAA` | `nodus.example` | `<public-ipv6>` | Primary IPv6 ingress (recommended) |
+
+Open **only** the public edge ports on your host firewall. All backend ports (`3000`, `3003`, `3006`–`3010`, `8080`, `5432`, `6379`) must remain private on a loopback interface, container bridge network, or VLAN.
+
+| Port / Proto | Direction | Required | Purpose |
+| --- | --- | --- | --- |
+| `80/tcp` | Inbound | Yes (auto-TLS) | ACME HTTP-01 challenge and HTTP → HTTPS redirect |
+| `443/tcp` | Inbound | Yes | HTTPS (HTTP/1.1 & HTTP/2) for API, ActivityPub, WebSocket, and SSR |
+| `443/udp` | Inbound | Recommended | HTTP/3 (QUIC) for `Alt-Svc: h3=":443"; ma=86400` clients and NSP v1 streams |
+| `443/tcp` & `443/udp` | Outbound | Yes | Federation delivery, remote media/actor fetches, and NSP v1 subscriptions |
+
+<Aside type="caution" title="Do not expose backend or database ports">
+  PostgreSQL (`5432`), Valkey (`6379`), LibreTranslate (`5000`), internal gRPC ports (`3007`, `3009`), and Nodus AIO's wizard port (`8080`) must never be reachable from the public internet.
+</Aside>
+
+## 2. PostgreSQL 15+ Database & Extensions
+
+PostgreSQL 15 or newer is the authoritative store for Nodus (`0001_init.sql` through `0097_nodus_sync_protocol.sql`). Provision a dedicated role and database, then enable the extensions used for case-insensitive handles, trigram search, and optional vector similarity:
+
+```sql
+CREATE USER nodus WITH PASSWORD 'replace-with-strong-password';
+CREATE DATABASE nodus OWNER nodus ENCODING 'UTF8' TEMPLATE template0;
+
+\c nodus
+CREATE EXTENSION IF NOT EXISTS citext;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- Optional: enable when running nodus-calc recommendation embeddings
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+- `citext` and `pg_trgm` support case-insensitive uniqueness and fast text search indexes.
+- `vector` (`pgvector`) is optional unless you run recommendation similarity queries in `nodus-calc`.
+- Connection string format:
+  ```text
+  NODUS_DATABASE_URL=postgres://nodus:replace-with-strong-password@db.internal:5432/nodus
+  ```
+- Pool sizing per backend process defaults to `10` connections (`NODUS_DATABASE_CONNECTIONS`). On a multi-role deployment with 2 `api` replicas plus workers, size PostgreSQL `max_connections` comfortably above the sum of every service's pool plus headroom for `psql` and `pg_dump`.
+
+## 3. Optional Supporting Services
+
+### Valkey / Redis (Home Timeline Cache)
+
+Nodus runs correctly with no Redis or Valkey instance. Add Valkey when scaling beyond one `api` replica or when you want cross-replica invalidation and sharded home timeline caching:
+
+- Set `NODUS_VALKEY_URL=redis://valkey:6379` (or `rediss://...` with TLS).
+- Optional pub/sub channel override: `NODUS_VALKEY_CHANNEL`.
+- Optional sharded cache: `NODUS_HOME_SHARDS`, `NODUS_HOME_SHARD_URLS`, and `NODUS_HOME_CAP`.
+- A Valkey outage never loses data — home timelines fall back to Postgres reads until Valkey returns.
+
+### LibreTranslate (Post Translation)
+
+The SSR server (`nodus-web-server`) performs piece-based HTML tokenization and calls LibreTranslate while preserving links, mentions, and custom emoji. Results are cached in Postgres (`0087_translations.sql`) and can be pruned independently.
+
+- Set `NODUS_TRANSLATE_URL=http://translate.internal:5000/translate` on `nodus-web-server`.
+- Set `NODUS_TRANSLATE_API_KEY` only if your LibreTranslate instance requires authentication.
+
+### System Media Tools (`ffmpeg` / `ffprobe`)
+
+Image and video variant transcoding requires both `ffmpeg` and `ffprobe` compiled with `libvpx` (`libvpx` and `libvpx-vp9`). The published `nodus-backend-api` and `nodus-backend-media` images already bundle them. On bare-metal/systemd hosts, verify:
+
+```sh
+ffmpeg -encoders | grep libvpx
+```
+
+Override paths if installed outside `$PATH` using `NODUS_FFMPEG` and `NODUS_FFPROBE`.
+
+## 4. Generating Cryptographic Keys
+
+<Steps>
+1. **Generate the RSA-2048 Federation Key (PKCS#8 PEM)**
+
+   Used by ActivityPub delivery, `NODUS_AUTHORIZED_FETCH` verification, and `nodus-sync-listener` HTTP signatures (`{NODUS_BASE_URL}/actor#main-key`):
+
+   ```sh
+   mkdir -p /etc/nodus/keys
+   openssl genpkey -algorithm RSA \
+     -pkeyopt rsa_keygen_bits:2048 \
+     -out /etc/nodus/keys/federation.pem
+   chmod 0600 /etc/nodus/keys/federation.pem
+   chown 10001:10001 /etc/nodus/keys/federation.pem
+   ```
+
+   Reference this file via `NODUS_FEDERATION_KEY_PATH=/etc/nodus/keys/federation.pem` (preferred over embedding inline PEM in `NODUS_FEDERATION_KEY`). Keep uid `10001` ownership when mounting into Nodus containers.
+
+2. **Generate `TOKEN_ENC_KEY` (32-byte Base64)**
+
+   `nodus-feed` and `nodus-calc` read `TOKEN_ENC_KEY` (**no `NODUS_` prefix**) to seal stored instance tokens for background sync:
+
+   ```sh
+   openssl rand -base64 32
+   ```
+
+   <Aside type="caution" title="Never rotate TOKEN_ENC_KEY casually">
+     There is no automatic re-sealing job. Rotating `TOKEN_ENC_KEY` renders existing sealed tokens undecryptable. Generate it once per host, store it in your secret manager/env file, and back it up alongside Postgres.
+   </Aside>
+
+3. **Optional: Generate Web Push VAPID Keys (P-256)**
+
+   To enable browser Web Push (`GET /api/v1/push/subscription`), generate a matching base64url P-256 key pair and set both `NODUS_VAPID_PUBLIC_KEY` and `NODUS_VAPID_PRIVATE_KEY` (plus optional `NODUS_VAPID_SUBJECT`, defaulting to `mailto:admin@<NODUS_DOMAIN>`). Leaving both unset keeps the API running and returns `501` for push subscription writes; setting only one fails startup.
+
+4. **Check Clock Synchronization**
+
+   HTTP Signatures reject `Date` headers skewed by more than an hour (and strict peers require even tighter windows). Confirm NTP (`chrony` or `systemd-timesyncd`) is active before federating:
+
+   ```sh
+   timedatectl status | grep -E "synchronized|NTP"
+   ```
+</Steps>
+
+**Next:** [2.1 Quick Start with Nodus AIO →](../aio-quickstart/)

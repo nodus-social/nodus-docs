@@ -1,11 +1,156 @@
 ---
-title: Recommender Engine
-description: How nodus-recommender computes pgvector similarity and ranking signals asynchronously.
+title: "4.1 nodus-recommender: Similarity, Ranking & Diversity"
+description: Two-deployable architecture, inverse-popularity signals, linear account & post ranking formulas, decaying penalties, MMR diversity, and exploration.
 ---
 
-The sibling `recommender/` workspace (`feeds`, `calculator`, `store`, `cache`, `net`) runs two roles:
+import { Aside } from "@astrojs/starlight/components";
 
-- **`nodus-calc`:** Crawls public interactions, computes embeddings and similarity signals in PostgreSQL (`pgvector`), and maintains ranking tables.
-- **`nodus-feed`:** Serves low-latency browse and recommendation feeds without running heavy scoring inside `nodus-api` or the browser.
+The sibling `recommender/` workspace (**Rust edition 2024**) powers personalized account and post discovery without touching `nodus-api`'s latency budget or shipping any scoring logic to the browser.
 
-Private, direct, followers-only, and suspended content are strictly excluded from public recommendation candidates.
+## Two Deployables, One Postgres Seam
+
+Like `nodus-backend`, `nodus-recommender` separates **bounded request serving** from **unbounded graph computation** — using two binaries compiled from one image, enforcing table write ownership with separate database roles (`nodus_feeds` and `nodus_calculator`), and communicating exclusively through Postgres.
+
+| Dimension | `nodus-feeds` | `nodus-calculator` |
+| --- | --- | --- |
+| Workload | Read-heavy, stateless, N replicas | Heavy background jobs, M replicas |
+| Work per unit | One indexed read + O(500) arithmetic in `nodus-core` | Graph crawl, similarity, affinity, model fitting, retention |
+| Pool & timeout | `FEEDS_DB_MAX_CONNECTIONS` (`10`), `statement_timeout = 1s` | `CALC_DB_MAX_CONNECTIONS` (`4`), `statement_timeout = 30s` |
+| Derived tables | **Read-only** (`user_similarity`, `account_affinity`, `model_version`) | **Write** (plus `job` claiming & pruning) |
+| User-facing writes | `recommendation_item`, `interaction_event`, `app_user` | Prunes old snapshots & telemetry (90 d) |
+
+Redis is strictly ephemeral (10 min token verification cache, 60 s feed snapshot cache, shared per-host crawl budgets, `lock:recompute` advisory lock, rate limits). `nodus-core` itself has **no I/O, no clock, and no async**, compiling cleanly to `wasm32-unknown-unknown`.
+
+## Job Tiers in `nodus-calculator`
+
+| Tier | Job | Cadence |
+| --- | --- | --- |
+| P0 | `sync_user` (following, favourites, bookmarks, notifications) | On consent, then daily |
+| P1 | `expand_follows` (accounts followed by `>= 2` users) | Hourly, budget-capped |
+| P2 | `refresh_account` (metadata refresh) | 7-day TTL |
+| P3 | `fetch_statuses` (recent posts of top candidate authors) | Every 6 h |
+| — | `recompute_similarity` / `recompute_affinity` | After P0/P1 batch or nightly (`03:00 UTC`) |
+| — | `fit_model` (offline logistic regression → `model_version`) | Weekly, offline |
+| P4 | `retain` (batched `LIMIT` deletes) | Hourly |
+
+## Inverse-Popularity Signals & User–User Similarity
+
+To keep mega-accounts from dominating every overlap, every signal is **inverse-popularity weighted**:
+
+```text
+w_follow(i) = 1 / ln(e + followers_count(i))
+w_status(s) = 1 / ln(e + favourite_count(s))
+w_target(a) = 1 / ln(e + distinct_engagers(a))
+```
+
+Pairwise similarity computes IDF-weighted cosine overlap over measurable components, **renormalizing by the sum of measurable weights** so non-user crawled "reference" neighbours (which never expose private favourites) are not systematically under-scored:
+
+```text
+similarity(u, v) = (Σ_c w_c · component_c) / (Σ_c w_c over measurable components)
+
+w_co_follow   = 0.55    w_co_boost    = 0.15
+w_co_fav      = 0.10    w_co_reply    = 0.10    w_reciprocity = 0.05
+```
+
+Only neighbours with `similarity >= 0.05` are retained (**top 50 per user**). Reference neighbours enter only through a coverage gate (`>= 0.8` of claimed `following_count` stored and `>= 40` follows).
+
+### Candidate Sources & Popularity Damping
+
+Candidates combine three deduplicated sources, keeping the **top 500** per user in `account_affinity`:
+
+1. **Similar-user propagation:** `score[c] += similarity(u, v) · w_follow(c)` across top-50 user and reference neighbours.
+2. **Two-hop graph path:** Through followees `i ∈ F(u)`, promoted to `k = 0.6` when `u` has engaged with `i` (favourite/boost/reply) and `k = 0.25` otherwise.
+3. **Co-engagement:** Accounts engaged by `>= 2` of `u`'s followees or similar users (`+ 0.35 · Σ w_engager(a)`).
+
+Raw scores are compressed with popularity damping (`AFFINITY_DAMPING = 0.5`):
+
+```text
+final[c] = score[c] / (1 + ln(1 + followers_count(c)))^0.5
+```
+
+## Account Ranking Formula
+
+`nodus-feeds` applies a transparent linear model (weights stored in `model_version.weights`, cached 60 s):
+
+```text
+score(u, c) =  w_sim     · affinity[u,c] · taste_factor(u,c) · popularity_lift(c)
+             + w_support · log1p(support[c]) / log1p(50)
+             + w_eng     · engagement_prior(c)
+             + w_fresh   · exp(-age_days / 30)
+             + w_local   · (c.instance_host = u.instance_host)
+             + w_lang    · (u.languages ∩ c.languages ≠ ∅)
+             + w_stable  · exp(-shown_age_days / 7)
+             − w_fatigue · attention(u, c, 7d)
+             − w_penalty · penalty(u, c)
+```
+
+| Term / Weight | Seed Value / Constant | Role |
+| --- | --- | --- |
+| `w_sim` | `1.00` | Graph evidence, scaled by `taste_factor` and `popularity_lift` (`clamp(follow_rate / expected_rate, 0.25, 4.0)`) |
+| `w_support` | `0.35` | Distinct similar users backing the candidate |
+| `w_eng` | `0.25` | Attributed engagement prior (never raw popularity) |
+| `w_fresh` | `0.20` | Activity recency (`exp(-age_days / 30)`) |
+| `w_local` / `w_lang` | `0.10` / `0.10` | Mild home-instance and language match preference |
+| `w_taste` | `0.20` (`TASTE_TAU_DAYS = 180`) | `taste_factor = 1 − w_taste · (1 − exp(−follow_age_days / 180))` |
+| `w_stable` | `0.15` (`STABILITY_TAU_DAYS = 7`) | Hysteresis preventing equal-score lists from reshuffling every refresh |
+| `w_fatigue` | `0.30` | 7-day dwell-weighted attention (below) |
+| `w_dismiss` | `2.00` | Rejection penalty scale |
+
+### Decaying Penalties with Impression Shrinkage
+
+Rejections are stored as strengths — **`3` for `dismiss`** (7-day half-life) and **`5` for `not_interested`** (30-day half-life) — and read back decayed and shrunk by impression evidence `n`:
+
+```text
+penalty(u, c) = (strength · 0.5^(age / half_life)) · (n / (n + 3)) / 5
+```
+
+One impression yields `0.25` shrinkage; 25 impressions yield `0.89`. A fresh `not_interested` (`< 30` days) is skipped in the candidate path directly, while older rejections stay subject to the decaying penalty so positive future evidence can outvote them.
+
+### Dwell-Weighted Attention Fatigue
+
+Instead of counting raw page loads or enforcing permanent frequency caps, `attention(u, c, 7d)` weights each impression over the past 7 days against **that reader's own median dwell** (`baseline(u)`, requiring `>= 20` measured samples; otherwise `1.0`):
+
+```text
+impression_weight = min(dwell(e) / baseline(u), 3.0)   // or 1.0 when null
+```
+
+## Diversity & Exploration
+
+After scoring, two diversity constraints apply in order:
+
+1. **Per-instance cap:** At most **2 accounts** from the same `instance_host` in any 10 consecutive items.
+2. **MMR re-rank (`λ = 0.7`):**
+   ```text
+   mmr = 0.7 · score − 0.3 · max_{s ∈ selected} jaccard(F(c), F(s))
+   ```
+3. **5% exploration (`EXPLORE_RATE = 0.05`):** Slots sampled deterministically per user-day (partial Fisher–Yates over SplitMix64) from **ranks 51–200** so new accounts and decaying rejections keep getting measurable feedback. Pages shorter than 4 items receive zero exploration slots.
+
+## Post Ranking Formula
+
+The for-you post timeline draws from the top ~500 candidate authors plus followees' recent boosts (`POST_MAX_AGE_DAYS = 7`):
+
+```text
+post_score = affinity(author)
+           × 0.5^(age_hours / 8)                  -- 8-hour half-life
+           × engagement_prior(post)               -- attributed boosts/replies only
+           × reply_penalty                        -- 0.5 if replying to a non-followee
+           × media_penalty                        -- 0.9 if no text & media not preloadable
+           × (1 − 0.15 · min(seen_count, 3))      -- damp repeated views
+```
+
+<Aside type="caution" title="Hard Privacy & Safety Exclusions">
+  Private, direct, followers-only, blocked, muted, deleted, quarantined, suspended, moved, and blocked-instance accounts or posts are **strictly excluded** from public recommendation candidates. Every returned item must include a machine-generated `reason`, and ranking is deterministic per `(user, day, model_version)`.
+</Aside>
+
+## Cold-Start Ladder
+
+| Available Signal | Strategy | UI Label |
+| --- | --- | --- |
+| `>= 50` follows + engagement | Full linear model | Normal graph reasons |
+| `10–49` follows | Similarity + 2-hop only | *"people followed by people you follow"* |
+| `1–9` follows | 2-hop + instance-popular | *"popular on your instance"* |
+| `0` follows | Interest onboarding picker | *"pick a few accounts to get started"* |
+
+---
+
+You have finished **Book 4: Backend Development**. Continue to [Book 5: Frontend, APIs & SDK](../../frontend-sdk/) to see how `nodus-web` and `nodus-client-sdk` consume these endpoints and render cached state with zero passive loading transitions.

@@ -1,29 +1,145 @@
 ---
-title: Workspace & Build Rules
-description: Multi-repo editions, dependency push order, strict clippy policy, and local test commands.
+title: 1.2 Editions, Build Rules & Testing Discipline
+description: Rust edition boundaries (2021 vs 2024), strict clippy invariants, dependency push order, and exact local verification commands.
 ---
 
-import { Aside } from "@astrojs/starlight/components";
+import { Aside, TabItem, Tabs } from "@astrojs/starlight/components";
 
-<Aside type="caution" title="INV-BE-01 — Rust Edition 2021 in nodus-backend">
-  `nodus-backend` is **Rust edition 2021**: do **not** use `let` chains (`if let ... && ...`). Always use nested `if let`.
+Because Nodus spans multiple repositories with different downstream consumers and CI pipelines, build hygiene is enforced as part of the architecture. This chapter lists the rules that prevent cross-repo breaks, compiler surprises, and false test failures.
+
+## Rust Editions Across Workspaces
+
+| Repository | Crate Role | Rust Edition | Key Language Constraint |
+| --- | --- | --- | --- |
+| `sdk/` | Client SDK & `nodus-protocol` | **2024** | Compiles on native and `wasm32-unknown-unknown` |
+| `server-sdk/` | ActivityPub core, service auth, `sync-protocol` | **2024** | Verified with `--all-features` and `protocol.json` conformance tests |
+| `recommender/` | Feeds, calculator, similarity & ranking | **2024** | `core` remains pure and wasm-safe |
+| `nodus-backend/` | Instance API, store, workers, NSP services | **2021** | **No `let` chains** (`if let ... && ...`) |
+| `web/` | Leptos SSR/CSR frontend | **2024** | Client crate verified on `wasm32-unknown-unknown` |
+
+<Aside type="caution" title="INV-BE-01 — No let chains in nodus-backend">
+  `nodus-backend` compiles as **Rust edition 2021**. Writing `if let Some(a) = x && let Some(b) = y` will fail compilation under edition 2021. Always write nested `if let` blocks (or `let-else` / `match` tuples) inside `nodus-backend/`.
 </Aside>
+
+```rust
+// Required in nodus-backend (edition 2021):
+if let Some(actor) = activity.get("actor").and_then(Value::as_str) {
+    if let Some(host) = host_of(actor) {
+        return Some(host);
+    }
+}
+
+// Allowed in server-sdk / recommender / sdk / web (edition 2024),
+// NOT in nodus-backend:
+// if let Some(actor) = ... && let Some(host) = ... { ... }
+```
+
+## Strict Warning & Lint Policy
+
+Every workspace enables strict compile-time hygiene:
+
+- Workspace `Cargo.toml` sets `warnings = { level = "deny", priority = -1 }`.
+- Every GitHub Actions workflow exports `RUSTFLAGS: -D warnings`.
+- Formatting is checked with `cargo fmt --all -- --check`.
+- Linting runs `cargo clippy -- -D warnings`.
+- **Module ordering (`clippy::items_after_test_module`):** Always keep `#[cfg(test)] mod tests` at the **very bottom** of Rust source files. Adding a helper function, constant, or `impl` block after `mod tests` fails Clippy on Rust 1.101.
+- **CI action pinning:** GitHub Actions and Docker base images in `.github/workflows/*.yml` use verified latest **version tags** (never 40-character commit hashes or `@sha256:` digests) and `Swatinem/rust-cache` for incremental Rust build caching.
 
 ## Dependency Push Order
 
-Always push **`sdk/` and `server-sdk/` before `recommender/`, `nodus-backend/`, and `web/`** because downstream CI workflows check out sibling `@main` refs.
+Downstream CI workflows do not build against unpushed local path overrides; they check out sibling `@main` branches (`sdk@main`, `server-sdk@main`, and `nodus-backend@main`).
 
-## Local Verification Commands
+```mermaid
+flowchart LR
+  A["1. sdk/ & server-sdk/"]
+  B["2. recommender/"]
+  C["2. nodus-backend/"]
+  D["2. web/"]
 
-Keep `#[cfg(test)] mod tests` at the **bottom** of every Rust source file (`clippy::items_after_test_module`). Never run `cargo test -p nodus-server-api` without `--lib` (integration tests require a live Postgres DB).
+  A ==> B
+  A ==> C
+  A ==> D
+```
+
+<Aside type="caution" title="Always Push Upstream Libraries First">
+  When a change touches wire DTOs, `protocol.json`, `sync-protocol`, or `nodus-protocol`, push **`sdk/` and `server-sdk/` before pushing `recommender/`, `nodus-backend/`, or `web/`**. Pushing a downstream repo first will break CI against the older upstream `@main` commit.
+</Aside>
+
+In the root `nodus` superproject, leave `.devcontainer/devcontainer.json`, `.devcontainer/devcontainer.json.bak`, and unintended submodule gitlink changes uncommitted unless explicitly coordinating a superproject bump.
+
+## Exact Local Verification Commands
+
+Use these commands before pushing changes in each backend-related workspace:
+
+<Tabs>
+  <TabItem label="server-sdk">
+    ```sh
+    cargo fmt --all -- --check && \
+      RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings && \
+      cargo test --workspace --all-features
+    ```
+  </TabItem>
+  <TabItem label="nodus-backend">
+    ```sh
+    cargo fmt --all -- --check && \
+      RUSTFLAGS="-D warnings" cargo clippy --workspace --lib --bins -- -D warnings
+    ```
+  </TabItem>
+  <TabItem label="sdk (shared types)">
+    ```sh
+    cargo fmt --all -- --check && \
+      RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings && \
+      RUSTFLAGS="-D warnings" cargo clippy -p nodus-client-sdk --no-default-features --all-targets -- -D warnings && \
+      RUSTFLAGS="-D warnings" cargo clippy -p nodus-protocol --features wasm --target wasm32-unknown-unknown -- -D warnings && \
+      cargo test --workspace --all-features
+    ```
+  </TabItem>
+  <TabItem label="recommender">
+    ```sh
+    cargo fmt --all -- --check && \
+      RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings && \
+      cargo test -p nodus-core
+    ```
+  </TabItem>
+</Tabs>
+
+## Why You Must Pass `--lib` to `nodus-server-api`
+
+<Aside type="caution" title="Never run cargo test -p nodus-server-api without --lib">
+  The integration test files under `nodus-backend/crates/api/tests/` (such as `home_fanout.rs`, `home_timeline.rs`, and `home_fanout_timings.rs`) expect a live PostgreSQL database (`DATABASE_URL`) and, for fan-out tests, Valkey (`NODUS_TEST_VALKEY_URL`). Running `cargo test -p nodus-server-api` without `--lib` fails in offline or unit-test environments.
+</Aside>
+
+Use targeted library test filters during local iteration:
 
 ```sh
-# server-sdk (includes protocol.json conformance tests)
-cargo fmt --all -- --check && \
-  RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings && \
-  cargo test --workspace --all-features
+# Fast unit tests inside nodus-server-api (no Postgres required)
+cargo test -p nodus-server-api --lib <filter>
 
-# nodus-backend
-cargo fmt --all -- --check && \
-  RUSTFLAGS="-D warnings" cargo clippy --workspace --lib --bins -- -D warnings
+# Example: verify NSP sync-provider route coverage against protocol.json
+cargo test -p nodus-sync-provider --lib router_mounts_all_protocol_json_endpoints
+
+# Example: verify sync-protocol wire conformance against embedded protocol.json
+cargo test -p nodus-sync-protocol --test protocol_conformance
 ```
+
+If you are running against a local Postgres instance and Valkey broker for end-to-end verification, pass the environment variables explicitly:
+
+```sh
+DATABASE_URL=postgres://nodus:nodus@127.0.0.1:5432/nodus \
+NODUS_TEST_VALKEY_URL=redis://:PASSWORD@127.0.0.1:6390 \
+cargo test -p nodus-server-api
+```
+
+## Checking `protocol.json` Drift
+
+When changing any Nodus Sync Protocol v1 endpoint, enum variant, or field name, remember that the XML specification in `docs/spec/` compiles into `protocol.json`. `server-sdk/crates/sync-protocol/tests/protocol_conformance.rs` contains `embedded_protocol_json_matches_sibling_nodus_docs_when_present()`, which automatically compares the embedded schema copy against the sibling `docs/` repository when checked out side-by-side. See [3.1 Sync Provider, Sync Listener & Contract Tests](../services/) for the full walkthrough.
+
+## Known Pre-Existing Unrelated Test Failures
+
+When running full cross-repo checks from the superproject, do not mistake these pre-existing frontend test failures for backend regressions:
+
+- `nodus-route`: `route::screens::settings::tests::appearance_gates_the_layout_editor_on_the_extension_surface`
+- `nodus-web-server`: `document::tests::a_hydrated_card_carries_the_client_controls`
+- `nodus-web-server`: `pages::painting::the_appearance_page_links_to_the_layout_editor_only_where_nodus_is_served`
+
+Next: [1.3 Service Boundaries, IPC & the Umbrella Binary](../service-boundaries/).

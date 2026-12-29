@@ -1,32 +1,93 @@
 ---
-title: Features & User Experience
-description: User-facing capabilities that define Nodus across timelines, profiles, media, translation, accessibility, and security.
+title: "2.2 Feature Tour: A Day on Nodus"
+description: "Walk through a typical day using Nodus—from instant SSR first paint and SQL-filtered remote profiles to BlurHash media, live timelines, translation, accessibility, and session security."
 ---
 
-## Zero Passive `"Loading…"` Transitions
+import { Steps, Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
-Both signed-in and signed-out SSR render real profiles and threads immediately with `#nodus-page` JSON islands. On client navigation, warm clicks commit synchronously in **0 ms** from cache, and cold links fetch *only* the core entity (bounded to 2.5 s) before swapping routes. Placeholders appear only as pure `aria-hidden="true"` skeletons during cold/backfill SSR—never distracting transition banners.
+Architecture only matters when you can *feel* it while scrolling, replying, and moderating. This tour follows a realistic day on Nodus—from opening a cold link on your phone in the morning to reviewing active login sessions at night.
 
-## Rich Profiles & Social Parity
+## Morning: Opening a Cold Link & Instant Navigation
 
-- **Avatar decorations, roles, and badges** loaded directly with the account payload (including Misskey accounts like `@teruisi@misskey.io` and `@ochanomiya@misskey.io`).
-- **`isCat` animated cat ears** and online status badges synced with supported peers.
-- **SQL-backed profile browsing** (`only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` by newest/oldest/liked/boosted, paginated by `10`).
-- **SQL-backed follower/following filtering** (`q`, `mutuals`, `follows_you`, `you_follow`, `local`, `remote`) with accurate totals and polite background graph backfill (`x-nodus-backfill: pending`).
-- **Boost graph, groups, and libraries** (`0093_feed_groups.sql`, `0094_status_boost_graph.sql`, `0072_library.sql`).
+Someone messages you a link to a long thread hosted on a remote Misskey server: `https://nodus.example/@teruisi@misskey.io/123456`.
 
-## Media, Blurhash & Per-Image Sensitivity
+<Steps>
+  1. **Immediate server-rendered paint:** Whether you are signed in or signed out, `nodus-web-server` renders the real thread HTML immediately and attaches a `#nodus-page` JSON island containing the thread, author profile, and server capability flags.
+  2. **Zero-flicker hydration:** Before mounting, the WebAssembly client (`nodus-web-client`) runs `adopt_pending()` to populate `PUBLIC_STATUS`, `PUBLIC_ACCOUNT`, `THREAD_CONTEXT`, and the `nodus-sdk` store directly from that island. You never see a blank screen followed by `"Loading thread…"`.
+  3. **0 ms warm clicks:** Tapping back to Home, opening a Feed recommendation, or revisiting a recently viewed profile hits the in-memory `nodus-sdk` cache and commits synchronously in **0 ms**.
+  4. **Bounded cold transitions:** Clicking an uncached remote link fetches *only* the core entity with a **2.5 s** bounded timeout before swapping routes. If you change your mind and click another post mid-flight, `NAV_SEQ` cancels the stale click so the wrong thread never hijacks your screen.
+</Steps>
 
-- Images and video thumbnails store **natural dimensions and blurhash placeholders** on the backend so cards reserve exact aspect ratios before images load.
-- **Per-image sensitivity flags** keep blurred and revealed frames geometrically identical—uncensoring never triggers layout shift.
-- Reveal/hide state persists across card, body, and quote remounts on `wasm32`.
+<Aside type="tip" title="No passive loading walls">
+  Cold or backfilling lists render pure `aria-hidden="true"` skeleton rows
+  (`StatusCardSkeletonList` / `AccountRowSkeletonList`) that match the height
+  of real content. Filter bars stay mounted and interactive while data fills in.
+</Aside>
 
-## Live Remote Timelines & Piece-Preserving Translation
+## Mid-Morning: Exploring a 3,338-Follower Remote Profile
 
-- **Single-WebSocket Misskey live timeline:** Viewers can watch a remote server's live timeline while only one shared WebSocket opens on the backend per active host, propagating remote deletions cleanly over SSE `event: delete`.
-- **HTML-safe translation:** Status bodies are tokenized into translatable pieces and batched to LibreTranslate (`format: "text"` with alternatives), preserving links, mentions, and custom emoji, cached in Postgres (`0087_translations.sql`).
+Curious about the author, you tap their handle. On a traditional Fediverse server, you might hit a sparse stub with incomplete counts. On Nodus:
 
-## Accessibility & Security
+- **Expressive profile payloads:** Avatar decorations, role badges, animated **`isCat` cat ears**, and online status badges load right inside the account payload—preserving the identity Misskey and Nodus users expect.
+- **SQL-backed post filtering & sorting:** Switch between `only_media`, `exclude_replies`, `exclude_reblogs`, and `only_replies`, or sort by `newest`, `oldest`, `liked`, or `boosted`. Every filter executes directly in PostgreSQL (`GET /api/v1/accounts/:id/statuses` with `offset:` cursors), paginated cleanly by **`10`**.
+- **SQL-backed follower & following graphs:** Search by handle or name (`q`), or filter to `mutuals`, `follows_you`, `you_follow`, `local`, or `remote`. Nodus displays real server totals—for example **`10 of 3338 loaded`**—instead of misleading page lengths. When a background graph walk is still politely catching up, the API sends `x-nodus-backfill: pending` while keeping the first page immediately browsable.
 
-- **Keyboard Tab a11y:** Inset `focus-visible` rings on media/overlays, non-interactive blurred tiles behind `SensitiveOverlay` with `request_animation_frame` focus handoff after uncensoring (first activation uncensors, second opens the lightbox), and `Escape`/outside `pointerdown` picker dismissal.
-- **Auth & session security:** Built-in OAuth 2.1, optional custom OIDC, invite/approval flows, real server-side sign-out, trusted-proxy IP extraction, and privacy-preserving session IP risk analysis.
+## Lunch: Media, Video Thumbnails & Per-Image Sensitivity
+
+Scrolling your media-heavy Home timeline on a crowded train, you pass a post with four photos—two marked sensitive and two safe—plus a short video clip.
+
+- **Exact natural aspect ratios:** Backend media processing records natural dimensions (`meta.original` / `meta.small`) for both images and **video thumbnails**. Cards reserve `aspect-ratio: auto W / H; object-contain` before a single byte of the image downloads.
+- **Cached BlurHash placeholders:** A compact 12×12 BlurHash preview renders instantly inside the reserved box (`nodus-ui::blurhash`). Scrolling never jumps as full-resolution files arrive.
+- **Per-image sensitivity without layout shift:** Because sensitivity is tracked *per attachment*, only the flagged images sit behind `SensitiveOverlay`. Blurred and revealed frames are geometrically identical, so tapping to reveal never shifts surrounding text.
+- **Persistent reveal memory:** On `wasm32`, `nodus-ui::sensitive` remembers which posts you revealed or re-hid across card, body, and quote remounts, while remaining pure and stateless during SSR.
+
+## Afternoon: Reactions, Live Remote Timelines, Groups & Libraries
+
+During a break, you check in on a community event unfolding on another server and organize a few favorite posts for later:
+
+<CardGrid>
+  <Card title="Emoji Reactions & Status Sync" icon="heart">
+    React with standard Unicode or custom instance emoji instead of settling
+    for a single star. Role badges, avatar decorations, `isCat` ears, and online
+    status stay synchronized with compatible peers.
+  </Card>
+  <Card title="Single-WebSocket Live Remote Timelines" icon="signal">
+    Watch a remote Misskey server's live timeline directly inside Nodus. The
+    backend multiplexes all viewers onto **one shared WebSocket per active
+    host**, propagating remote deletions cleanly over SSE `event: delete`.
+  </Card>
+  <Card title="Groups & Media Libraries" icon="list-format">
+    Organize topic-focused spaces with feed groups (`0093_feed_groups.sql`),
+    trace conversations through the boost graph (`0094_status_boost_graph.sql`),
+    and curate saved assets inside personal media libraries
+    (`0072_library.sql`).
+  </Card>
+  <Card title="Piece-Based HTML-Safe Translation" icon="translate">
+    Tap *Translate* on a post in another language containing mentions, hashtags,
+    links, and custom emoji. Nodus tokenizes only the readable text pieces and
+    batches `format: "text"` requests to LibreTranslate (with alternatives),
+    preserving every link and custom emoji intact and caching results in
+    PostgreSQL (`0087_translations.sql`).
+  </Card>
+</CardGrid>
+
+## Evening: Keyboard-First Accessibility
+
+When you switch to a laptop and navigate entirely with `Tab`, `Shift+Tab`, `Enter`, and `Escape`, Nodus treats keyboard interaction as a first-class flow:
+
+- **Visible inset focus rings:** Media tiles and overlay controls render clear inset `focus-visible` rings so focus is never clipped by rounded corners or dark frames.
+- **Predictable sensitive-media focus handoff:** Blurred tiles behind `SensitiveOverlay` are non-interactive until revealed. Pressing `Enter` or `Space` once uncensors the image and hands focus cleanly to the revealed tile via `request_animation_frame`; pressing a second time opens the lightbox.
+- **Clean picker dismissal:** Emoji and reaction pickers close cleanly on `Escape` or an outside `pointerdown`, returning control to your timeline immediately.
+- **Automated UI guards:** The `nodus-ui` crate enforces accessibility, button contrast/semantics, and typography invariants in CI (`cargo test -p nodus-ui`).
+
+## Night: Security, Invites & Session Hygiene
+
+Before signing off, you open **Settings → Sessions** to confirm only your phone and laptop are connected:
+
+- **Built-in OAuth 2.1 + optional custom OIDC:** Sign in using Nodus's native authorization flow or an operator-configured external OIDC provider, alongside account invitations and approval workflows (`0086_invites_and_oidc.sql`).
+- **TOTP two-factor authentication:** Enrol an authenticator app with verification and recovery codes under the server-rendered `/auth/2fa` flow.
+- **Real server-side sign-out & session management:** Revoke individual browser sessions or third-party app grants directly from `GET`/`DELETE /api/v1/auth/sessions` and `/api/v1/oauth/authorizations`.
+- **Privacy-preserving session IP security:** Real client IPs are extracted strictly through `NODUS_TRUSTED_PROXIES`. Session security analysis (`crates/auth/src/security.rs`, `0088_session_security.sql`) flags suspicious session patterns and supports rapid revocation without shipping raw telemetry to third-party analytics services.
+- **Granular notification policies:** Per-kind switches (`accept`, `filter`, or `drop`) for mentions, favourites, boosts, follows, and more are enforced at write time so filtered noise never triggers a push event.
+
+Next up: [2.3 Discovery & Privacy-Preserving Recommendations](../recommendations/)

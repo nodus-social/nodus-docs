@@ -1,31 +1,90 @@
 ---
-title: What is Nodus?
-description: A Rust-native, Mastodon-compatible Fediverse platform designed for instant page loads, rich federation, and modular scaling.
+title: "1.1 Welcome to Nodus"
+description: "An introduction to Nodus: a Rust-native, Mastodon-compatible Fediverse platform built for instant UX, expressive federation, and modular operations."
 ---
 
-**Nodus** is a modern, Mastodon-compatible Fediverse platform built end-to-end in **Rust**. It combines a fast multi-role backend (`nodus-backend`), a canonical protocol & state-machine client SDK (`nodus-sdk`), a Leptos SSR + WebAssembly frontend (`nodus-web`), a `pgvector` recommendation service (`nodus-recommender`), and **Nodus Sync Protocol v1 (`nodus.sync.v1`)** for interactive, HTTP/3-friendly server-to-server syncing.
+import { Card, CardGrid, Aside, Steps } from "@astrojs/starlight/components";
+
+The Fediverse promised something rare on the modern web: social networks that talk across independent servers without handing every conversation to a single company. In practice, using and hosting federated software often feels heavier than it needs to—slow mobile page transitions, empty remote profiles, lingering deleted posts, and multi-runtime server stacks that demand constant care.
+
+**Nodus** is a Fediverse platform designed end-to-end in **Rust** to close that gap *without* leaving the Fediverse behind. Existing Mastodon apps connect to Nodus over familiar v1/v2 APIs, ActivityPub servers federate with it out of the box, and Misskey instances exchange rich profiles, reactions, and live timelines seamlessly. Underneath that compatibility sits a unified, modern stack built for speed, clarity, and long-term maintainability.
 
 ```mermaid
 flowchart LR
-  Users["Browsers &amp; Apps"] --> Web["nodus-web (SSR + WASM)"]
-  Users --> Api["nodus-api (Mastodon / Misskey / Nodus APIs)"]
-  Web --> Sdk["nodus-sdk (State Machine + Cache)"]
+  Users["Browsers and Apps"] --> Web["nodus-web (SSR + WASM)"]
+  Users --> Api["nodus-api (REST + Stream)"]
+  Web --> Sdk["nodus-sdk (State Machine)"]
   Sdk --> Api
-  Api --> Pg["PostgreSQL 15+"]
-  Fed["Mastodon &amp; Misskey Peers"] --> Api
-  Nsp["Nodus Peers (nodus.sync.v1)"] --> Sync["sync-provider / sync-listener"]
-  Sync --> Pg
+  Api --> Pg["PostgreSQL + pgvector"]
+  Peers["Mastodon and Misskey"] --> Api
+  NodusPeers["Nodus Peers (NSP v1)"] --> Pg
 ```
 
-## Who Nodus is for
+## The Four Design Pillars
 
-- **Users** who want instant page transitions (no `"Loading…"` walls), rich reactions, avatar decorations/badges, live remote timelines, built-in translation, and full keyboard accessibility.
-- **Self-hosters & operators** who want either a single-host wizard (`nodus-aio`) or clean role-separated containers that scale independently without Ruby/Node runtime overhead.
-- **Client developers** who want one Rust SDK (`nodus-sdk`) that talks to Nodus natively and gracefully adapts to Mastodon and Misskey instances.
-- **Protocol & backend engineers** who care about clean SQL seams, polite federation backfill, and machine-checked protocol specs (`protocol.json`).
+Every architectural and product choice across Nodus ties back to four foundational pillars:
 
-## Where to go next
+<CardGrid>
+  <Card title="1. Rust-Native Single Stack" icon="rocket">
+    Backend APIs, background workers, federation, client state management, the
+    recommendation engine, and the WebAssembly frontend are all written in Rust.
+    Strict workspace lints (`-D warnings`), shared wire contracts, and a single
+    database seam replace fragile Ruby/Node/JavaScript glue.
+  </Card>
+  <Card title="2. Mastodon Compatibility + Misskey Expressiveness" icon="puzzle">
+    You do not have to choose between ecosystem reach and expressive social
+    features. Nodus speaks Mastodon v1/v2 for third-party mobile apps and
+    ActivityPub for classic servers, while supporting Unicode and custom emoji
+    reactions, avatar decorations, role badges, animated `isCat` ears, online
+    status sync, and rich remote profiles.
+  </Card>
+  <Card title="3. Zero-Spinner Core-First UX" icon="approve-check">
+    Both signed-in and signed-out visitors receive real server-rendered HTML
+    backed by `#nodus-page` JSON islands. Warm navigation commits in **0 ms**
+    from cache, and cold links fetch only the core entity before swapping
+    routes—eliminating passive `"Loading…"` walls and layout shifts.
+  </Card>
+  <Card title="4. Interactive Sync Beyond Push-Only AP" icon="random">
+    Traditional ActivityPub relies on fire-and-forget pushes that leave gaps
+    when servers go offline or miss deletions. **Nodus Sync Protocol v1
+    (`nodus.sync.v1`)** layers stateless SHA-256 reconciliation and live
+    HTTP/3-friendly SSE/WebSocket streaming cleanly beside ActivityPub.
+  </Card>
+</CardGrid>
 
-- [Compared to Mastodon & Misskey](./comparison/) — honest strengths and trade-offs.
-- [Features & User Experience](./features/) — what feels different when using Nodus day-to-day.
-- [Approaches & Design Decisions](./decisions/) — the *why* behind our architecture.
+## Who Nodus Is Built For
+
+Depending on how you interact with the Fediverse, Nodus solves a different slice of the day-to-day problem:
+
+- **Everyday users** get fast page loads on mobile and desktop, accurate follower counts and SQL-powered profile filters, natural aspect-ratio media with BlurHash placeholders and per-image sensitivity toggles, built-in HTML-safe translation, and keyboard-first accessibility.
+- **Self-hosters and operators** can launch quickly with the **Nodus AIO** wizard (`nodus-aio`) or scale cleanly across **10 independent role containers** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, and `sync-listener`)—or run the single `nodus` umbrella binary—without juggling Ruby workers and Node streaming daemons.
+- **Third-party client developers** can build directly against **`nodus-sdk`**, a framework-agnostic Rust state machine with canonical Nodus types and thin Mastodon and Misskey compatibility adapters.
+- **Protocol and backend engineers** get a clean one-way crate graph, a single SQL seam (`crates/store`), polite per-host federation backfill, and machine-checked XML specifications that compile into `protocol.json` and run directly inside Rust test suites.
+
+<Aside type="tip" title="Compatible by default">
+  Nodus does not fork the social graph. Users on Mastodon, Misskey, Pleroma,
+  Akkoma, and GoToSocial follow, reply to, boost, and react with Nodus users
+  without installing anything special on their own servers.
+</Aside>
+
+## What Is Inside These Docs
+
+The documentation is organized as **five progressive books**. Start at the top if you are new to Nodus, or jump directly to the book that matches your role:
+
+| Book | Title | What You Will Learn |
+| --- | --- | --- |
+| **Book 1** | **About Nodus** *(you are here)* | The problems Nodus solves, honest comparisons, a day-in-the-life feature tour, privacy-first discovery, the 6-repo map, and core architectural decisions. |
+| **Book 2** | [Server Hosting](../hosting/) | Quick-start deployment with `nodus-aio`, multi-role topology, reverse-proxy routing, environment configuration, backups, and upgrades. |
+| **Book 3** | [Protocols](../protocols/) | ActivityPub baseline, polite hybrid Misskey/AP federation, **Nodus Sync Protocol v1**, and machine-checked XML wire contracts. |
+| **Book 4** | [Backend Development](../backend/) | Workspace rules (including Rust 2021 invariants), service crates, SQL storage & migrations, backfill, media, auth security, and the recommender engine. |
+| **Book 5** | [Frontend, APIs & SDK](../frontend-sdk/) | HTTP/SSE/WS API surface, `nodus-sdk` state machine design, third-party client guide, `nodus-web` SSR/CSR architecture, accessibility, and mobile performance. |
+
+## Recommended Reading Path in Book 1
+
+<Steps>
+  1. **Understand the problem space** in [1.2 The Fediverse Problems Nodus Solves](./vision-and-problems/) and [2.1 Nodus vs. Mastodon, Misskey & Pleroma](./comparison/).
+  2. **Explore the user experience** in [2.2 Feature Tour: A Day on Nodus](./features/) and [2.3 Discovery & Privacy-Preserving Recommendations](./recommendations/).
+  3. **See how the engineering fits together** in [3.1 How the Pieces Fit Together](./system-map/) and [3.2 Architectural Decisions & Trade-offs](./decisions/).
+</Steps>
+
+Next up: [1.2 The Fediverse Problems Nodus Solves](./vision-and-problems/)

@@ -15,7 +15,7 @@ export default defineConfig({
     starlight({
       title: "Nodus Documentation",
       description:
-        "Complete guides for Nodus: overview & comparisons, server hosting, federation & NodusSync protocols, backend engineering, and frontend/API/SDK docs.",
+        "Complete five-book handbook for Nodus: overview & comparisons, server hosting, ActivityPub -> Nodus Sync -> Misskey/Mastodon protocols, backend engineering, and frontend/API/SDK docs.",
       customCss: ["./src/styles/custom.css"],
       social: [
         {
@@ -32,10 +32,40 @@ export default defineConfig({
             link: "/overview/",
             icon: "open-book",
             items: [
-              { label: "What is Nodus?", slug: "overview" },
-              { label: "Compared to Mastodon & Misskey", slug: "overview/comparison" },
-              { label: "Features & User Experience", slug: "overview/features" },
-              { label: "Approaches & Design Decisions", slug: "overview/decisions" },
+              {
+                label: "Chapter 1: Introduction & Vision",
+                items: [
+                  { label: "1.1 Welcome to Nodus", slug: "overview" },
+                  {
+                    label: "1.2 The Fediverse Problems Nodus Solves",
+                    slug: "overview/vision-and-problems",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 2: Landscape & User Experience",
+                items: [
+                  {
+                    label: "2.1 Nodus vs. Mastodon, Misskey & Pleroma",
+                    slug: "overview/comparison",
+                  },
+                  { label: "2.2 Feature Tour: A Day on Nodus", slug: "overview/features" },
+                  {
+                    label: "2.3 Discovery & Privacy-Preserving Recommendations",
+                    slug: "overview/recommendations",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 3: Architecture & Design Decisions",
+                items: [
+                  { label: "3.1 How the Pieces Fit Together", slug: "overview/system-map" },
+                  {
+                    label: "3.2 Architectural Decisions & Trade-offs",
+                    slug: "overview/decisions",
+                  },
+                ],
+              },
             ],
           },
           {
@@ -44,11 +74,48 @@ export default defineConfig({
             link: "/hosting/",
             icon: "setting",
             items: [
-              { label: "Hosting Overview", slug: "hosting" },
-              { label: "Nodus AIO Quick Start", slug: "hosting/aio-quickstart" },
-              { label: "Multi-Role & Ingress", slug: "hosting/multi-role" },
-              { label: "Environment Configuration", slug: "hosting/configuration" },
-              { label: "Operations & Upgrades", slug: "hosting/operations" },
+              {
+                label: "Chapter 1: Planning & Prerequisites",
+                items: [
+                  { label: "1.1 Choosing Your Deployment Path", slug: "hosting" },
+                  { label: "1.2 DNS, TLS, Postgres & Keys", slug: "hosting/prerequisites" },
+                ],
+              },
+              {
+                label: "Chapter 2: Installation Paths",
+                items: [
+                  { label: "2.1 Quick Start with Nodus AIO", slug: "hosting/aio-quickstart" },
+                  { label: "2.2 Multi-Role Production Topology", slug: "hosting/multi-role" },
+                  {
+                    label: "2.3 Umbrella Binary & Systemd",
+                    slug: "hosting/umbrella-and-systemd",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 3: Ingress, Configuration & Security",
+                items: [
+                  {
+                    label: "3.1 Reverse Proxy, HTTP/3 & Streaming",
+                    slug: "hosting/ingress-and-http3",
+                  },
+                  { label: "3.2 Environment Variable Reference", slug: "hosting/configuration" },
+                  { label: "3.3 Security & Abuse Hardening", slug: "hosting/security-hardening" },
+                ],
+              },
+              {
+                label: "Chapter 4: Day-2 Operations",
+                items: [
+                  {
+                    label: "4.1 Upgrades, Migrations & Atomic SSR Swaps",
+                    slug: "hosting/operations",
+                  },
+                  {
+                    label: "4.2 Health Checks, Pruning & Troubleshooting",
+                    slug: "hosting/monitoring-and-maintenance",
+                  },
+                ],
+              },
             ],
           },
           {
@@ -58,36 +125,88 @@ export default defineConfig({
             icon: "document",
             items: [
               {
-                label: "Protocol Guides",
+                label: "Chapter 1: ActivityPub Foundations",
                 items: [
-                  { label: "Protocols Overview", slug: "protocols" },
-                  { label: "ActivityPub Baseline", slug: "protocols/activitypub" },
+                  { label: "1.1 The Protocol Story", slug: "protocols" },
                   {
-                    label: "Advanced Federation & Misskey Hybrid",
+                    label: "1.2 Discovery, Actors & HTTP Signatures",
+                    slug: "protocols/activitypub",
+                  },
+                  {
+                    label: "1.3 Activities, Addressing & Delivery Guarantees",
+                    slug: "protocols/activitypub-objects",
+                  },
+                  {
+                    label: "1.4 Where Push-Only ActivityPub Falls Short",
+                    slug: "protocols/activitypub-limits",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 2: Nodus Sync Protocol v1",
+                items: [
+                  {
+                    label: "2.1 Overview, Discovery & HTTP/3 Transport",
+                    slug: "protocols/nodus-sync",
+                  },
+                  {
+                    label: "2.2 Level 1: Eventless Dedup Catch-Up",
+                    slug: "protocols/nodus-sync-dedup",
+                  },
+                  {
+                    label: "2.3 Level 2: Streaming, Leases, Coalescing & Gap Recovery",
+                    slug: "protocols/nodus-sync-streaming",
+                  },
+                  {
+                    label: "2.4 Full Instance Sync & ActivityPub Deduplication",
+                    slug: "protocols/nodus-sync-full-sync-and-ap-dedup",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 3: Misskey & Mastodon Compatibility",
+                items: [
+                  {
+                    label: "3.1 Misskey Native Hybrid & Live Remote Timelines",
+                    slug: "protocols/compat-misskey",
+                  },
+                  {
+                    label: "3.2 Mastodon Backfill, Delete Reconciliation & Politeness",
+                    slug: "protocols/compat-mastodon",
+                  },
+                  {
+                    label: "3.3 Peer Negotiation & Cross-Protocol Coexistence",
                     slug: "protocols/advanced-federation",
                   },
-                  { label: "Nodus Sync Protocol v1", slug: "protocols/nodus-sync" },
                 ],
               },
               {
-                label: "Wire Contracts (XML)",
+                label: "Chapter 4: Machine-Checked XML Wire Contracts",
                 items: [
-                  { label: "Shared Types", slug: "protocols/reference/shared-types" },
-                  { label: "Dedup Contract (Level 1)", slug: "protocols/reference/sync-dedup" },
-                  { label: "Stream Contract (Level 2)", slug: "protocols/reference/sync-stream" },
-                ],
-              },
-              {
-                label: "Exchange Rules & Verification",
-                items: [
-                  { label: "Dedup Exchanges", slug: "protocols/reference/dedup-exchange" },
                   {
-                    label: "Stream & Lease Exchanges",
-                    slug: "protocols/reference/stream-exchange",
+                    label: "4.1 Wire Contract Schemas",
+                    items: [
+                      { label: "Shared Types", slug: "protocols/reference/shared-types" },
+                      { label: "Dedup Contract (Level 1)", slug: "protocols/reference/sync-dedup" },
+                      {
+                        label: "Stream Contract (Level 2)",
+                        slug: "protocols/reference/sync-stream",
+                      },
+                    ],
                   },
                   {
-                    label: "Invariant Verification Matrix",
-                    slug: "protocols/reference/invariants",
+                    label: "4.2 Exchange Flows & Invariants",
+                    items: [
+                      { label: "Dedup Exchanges", slug: "protocols/reference/dedup-exchange" },
+                      {
+                        label: "Stream & Lease Exchanges",
+                        slug: "protocols/reference/stream-exchange",
+                      },
+                      {
+                        label: "Invariant Verification Matrix",
+                        slug: "protocols/reference/invariants",
+                      },
+                    ],
                   },
                 ],
               },
@@ -99,12 +218,63 @@ export default defineConfig({
             link: "/backend/",
             icon: "laptop",
             items: [
-              { label: "Backend Overview", slug: "backend" },
-              { label: "Workspace & Build Rules", slug: "backend/workspace" },
-              { label: "Service Crates & NSP", slug: "backend/services" },
-              { label: "Storage & Migrations", slug: "backend/storage" },
-              { label: "Backfill, Media & Auth", slug: "backend/federation-media" },
-              { label: "Recommender Engine", slug: "backend/recommender" },
+              {
+                label: "Chapter 1: Workspace & Service Architecture",
+                items: [
+                  { label: "1.1 Backend Architecture Story", slug: "backend" },
+                  {
+                    label: "1.2 Editions, Build Rules & Testing Discipline",
+                    slug: "backend/workspace",
+                  },
+                  {
+                    label: "1.3 Service Boundaries, IPC & the Umbrella Binary",
+                    slug: "backend/service-boundaries",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 2: Data, Storage & Delivery",
+                items: [
+                  {
+                    label: "2.1 The SQL Seam, ULIDs & Materialized Timelines",
+                    slug: "backend/storage",
+                  },
+                  {
+                    label: "2.2 Schema Evolution & Key Tables",
+                    slug: "backend/migrations-and-schema",
+                  },
+                  {
+                    label: "2.3 Outbound Delivery Queue & Retention Pruning",
+                    slug: "backend/delivery-and-pruning",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 3: Core Subsystems",
+                items: [
+                  {
+                    label: "3.1 Sync Provider, Sync Listener & Contract Tests",
+                    slug: "backend/services",
+                  },
+                  {
+                    label: "3.2 Backfill Workers, Media Pipeline & Translation",
+                    slug: "backend/federation-media",
+                  },
+                  {
+                    label: "3.3 OAuth 2.1, Custom OIDC, Invites & Session Security",
+                    slug: "backend/auth-and-security",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 4: Recommendation Engine",
+                items: [
+                  {
+                    label: "4.1 nodus-recommender: Similarity, Ranking & Diversity",
+                    slug: "backend/recommender",
+                  },
+                ],
+              },
             ],
           },
           {
@@ -113,12 +283,54 @@ export default defineConfig({
             link: "/frontend-sdk/",
             icon: "puzzle",
             items: [
-              { label: "Overview", slug: "frontend-sdk" },
-              { label: "Provided HTTP, SSE & WS APIs", slug: "frontend-sdk/provided-apis" },
-              { label: "Nodus Client SDK (nodus-sdk)", slug: "frontend-sdk/nodus-sdk" },
-              { label: "3rd-Party Client Cookbook", slug: "frontend-sdk/sdk-client-guide" },
-              { label: "nodus-web SSR & Core-First CSR", slug: "frontend-sdk/web-architecture" },
-              { label: "UI, A11y & Mobile Performance", slug: "frontend-sdk/web-ui-perf" },
+              {
+                label: "Chapter 1: Server API Surface",
+                items: [
+                  { label: "1.1 From Wire API to Rendered Pixel", slug: "frontend-sdk" },
+                  {
+                    label: "1.2 Canonical Nodus HTTP, SSE & WS APIs",
+                    slug: "frontend-sdk/provided-apis",
+                  },
+                  {
+                    label: "1.3 Mastodon & Misskey Compatibility and OpenAPI",
+                    slug: "frontend-sdk/compat-and-openapi",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 2: The Nodus Client SDK",
+                items: [
+                  {
+                    label: "2.1 SDK Architecture: Nodus-First & matrix-rust-sdk Inspired",
+                    slug: "frontend-sdk/nodus-sdk",
+                  },
+                  {
+                    label: "2.2 Ports, State Machine, Caching & Sync",
+                    slug: "frontend-sdk/sdk-ports-and-state",
+                  },
+                  {
+                    label: "2.3 Building a 3rd-Party Client Cookbook",
+                    slug: "frontend-sdk/sdk-client-guide",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 3: The nodus-web Leptos Frontend",
+                items: [
+                  {
+                    label: "3.1 Core-First SSR, JSON Islands & Instant Prefetch",
+                    slug: "frontend-sdk/web-architecture",
+                  },
+                  {
+                    label: "3.2 Mobile Performance & Scroll Stability",
+                    slug: "frontend-sdk/web-ui-perf",
+                  },
+                  {
+                    label: "3.3 Media Framing, Sensitive Content & Keyboard Accessibility",
+                    slug: "frontend-sdk/web-a11y-and-media",
+                  },
+                ],
+              },
             ],
           },
         ]),

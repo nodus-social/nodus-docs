@@ -1,56 +1,235 @@
 ---
-title: Multi-Role Services & Ingress
-description: The 10 published backend role images, nodus-web SSR bundle, and Caddy HTTP/3 routing.
+title: 2.2 Multi-Role Production Topology
+description: Run all 10 published Nodus backend role images plus nodus-web SSR with Docker Compose, internal networks, healthchecks, and replicas.
 ---
 
-Caddy is the only publicly exposed process. It terminates TLS (HTTP/3 QUIC, HTTP/2, HTTP/1.1), emits `Alt-Svc: h3=":443"; ma=86400`, and splits traffic cleanly between `nodus-api`, `nodus-sync-provider`, `nodus-media`, and `nodus-web-server`:
+import { Aside } from "@astrojs/starlight/components";
+
+For community and production deployments, run each Nodus role as its own container. Separating roles gives you independent restart policies, clean blast-radius isolation, per-service resource limits, and horizontal scaling for `api` and `media` without duplicating background workers.
+
+## The 10 Published Backend Role Images + Web SSR
+
+All backend images are `linux/amd64` Debian bookworm images published to `ghcr.io/nodus-social/nodus-backend-<role>`, running as uid `10001` with `tini` as entrypoint. Only `api` and `media` include `ffmpeg`/`ffprobe`.
+
+| Role | Image | Default Bind / Ports | Responsibility |
+| --- | --- | --- | --- |
+| `api` | `nodus-backend-api` | `0.0.0.0:3000` | Mastodon/Misskey/Nodus APIs, OAuth/OIDC, ActivityPub inbox/outbox, live streams, backfill |
+| `media` | `nodus-backend-media` | `0.0.0.0:3003` | Serves media blobs & runs `ffmpeg`/`ffprobe` variant transcoding |
+| `feed` | `nodus-backend-feed` | `0.0.0.0:3000` | Recommendation, browse, and sync token surface |
+| `scan` | `nodus-backend-scan` | Control gRPC | Media/content scanner sweep worker |
+| `prune` | `nodus-backend-prune` | Control gRPC | Hourly retention: orphaned media, tombstones, link previews, remote status TTL, `sync_event` compaction |
+| `calc` | `nodus-backend-calc` | Control gRPC | Recommender crawling, similarity, and ranking loop |
+| `docs` | `nodus-backend-docs` | HTTP `:3006`, gRPC `:3007` | Push-based OpenAPI aggregator and Swagger UI |
+| `propagator` | `nodus-backend-propagator` | HTTP `:3008`, gRPC `:3009` | Internal micro-batched SSE/gRPC event propagator |
+| `sync-provider` | `nodus-backend-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) HTTP/SSE/WS provider |
+| `sync-listener` | `nodus-backend-sync-listener` | Control gRPC | Nodus Sync Protocol v1 subscriber worker with lease renewal, gap recovery & reconciliation |
+| `web` | `nodus-web` | `127.0.0.1:8080` (override `0.0.0.0:8080` in Docker) | Leptos SSR server (`nodus-web-server`) + WASM/static bundle (`/srv/nodus`) |
+
+## Topology Diagram
 
 ```mermaid
 flowchart TD
-  Internet["Clients &amp; Remote Peers"] --> Caddy["Caddy TLS / HTTP/3 :443"]
-  Caddy -->|"/.well-known/nodus-sync, /federation/sync/v1/*"| SyncP["nodus-sync-provider :3010"]
-  Caddy -->|"/api/*, /users/*, /inbox, /nodeinfo/*"| Api["nodus-api :3000"]
-  Caddy -->|"/media/*"| Media["nodus-media :3003"]
-  Caddy -->|"HTML / SSR / static /srv/nodus"| Web["nodus-web-server :8080"]
+  Edge["Caddy TLS / HTTP/3 (:443)"] -->|"/api/*, /users/*, /inbox"| Api["api (replicas: 2)"]
+  Edge -->|"/media/*"| Media["media (replicas: 2)"]
+  Edge -->|"/.well-known/nodus-sync, /federation/sync/v1/*"| SyncP["sync-provider :3010"]
+  Edge -->|"HTML / SSR / static"| Web["web (nodus-web-server)"]
+  Api --> Pg["PostgreSQL 15+"]
+  SyncP --> Pg
+  Workers["scan / prune / calc / sync-listener"] --> Pg
 ```
 
-## Example Caddyfile Routing
+## Annotated `docker-compose.yml` Template
 
-```text
-nodus.example {
-  handle /.well-known/nodus-sync {
-    reverse_proxy sync-provider:3010
-  }
-  handle /federation/sync/v1/* {
-    reverse_proxy sync-provider:3010 {
-      flush_interval -1
-    }
-  }
-  handle /media/* {
-    reverse_proxy media:3003
-  }
-  handle /api/* {
-    reverse_proxy api:3000 {
-      flush_interval -1
-    }
-  }
-  handle {
-    reverse_proxy web:8080
-  }
-}
+Save shared secrets in `/etc/nodus/nodus.env` (never commit secrets to Git). The example below uses two internal networks: `edge` (between Caddy and HTTP backends) and `internal` (database, Valkey, gRPC, and workers).
+
+```yaml
+# /etc/nodus/compose.yml
+name: nodus
+
+networks:
+  edge:
+  internal:
+    internal: true
+
+volumes:
+  pg-data:
+  valkey-data:
+  media-data:
+  caddy-data:
+  caddy-config:
+
+x-backend-common: &backend-common
+  env_file:
+    - /etc/nodus/nodus.env
+  restart: unless-stopped
+  networks:
+    - internal
+  depends_on:
+    postgres:
+      condition: service_healthy
+  volumes:
+    - media-data:/var/lib/nodus/media
+    - /etc/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - /etc/nodus/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - edge
+
+  postgres:
+    image: pgvector/pgvector:pg15
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nodus
+      POSTGRES_DB: nodus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nodus -d nodus"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  valkey:
+    image: valkey/valkey:8
+    restart: unless-stopped
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    volumes:
+      - valkey-data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  api:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-api:main
+    environment:
+      NODUS_BIND: "0.0.0.0:3000"
+      NODUS_VALKEY_URL: "redis://valkey:6379"
+      NODUS_MEDIA_DIR: "/var/lib/nodus/media"
+      NODUS_MEDIA_VARIANTS_DIR: "/var/lib/nodus/media/variants"
+      NODUS_PROPAGATOR_GRPC_URL: "http://propagator:3009"
+      NODUS_DOCS_GRPC_URL: "http://docs:3007"
+    networks:
+      - edge
+      - internal
+    deploy:
+      replicas: 2
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  media:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-media:main
+    environment:
+      NODUS_BIND: "0.0.0.0:3003"
+      NODUS_MEDIA_DIR: "/var/lib/nodus/media"
+      NODUS_MEDIA_VARIANTS_DIR: "/var/lib/nodus/media/variants"
+      NODUS_MEDIA_VIDEO_CODEC: "vp8"
+    networks:
+      - edge
+      - internal
+    deploy:
+      replicas: 2
+
+  feed:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-feed:main
+    environment:
+      NODUS_BIND: "0.0.0.0:3000"
+    networks:
+      - edge
+      - internal
+
+  scan:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-scan:main
+    environment:
+      NODUS_TELEMETRY_BIND: "0.0.0.0:3101"
+
+  prune:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-prune:main
+    environment:
+      NODUS_TELEMETRY_BIND: "0.0.0.0:3102"
+
+  calc:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-calc:main
+    environment:
+      NODUS_TELEMETRY_BIND: "0.0.0.0:3103"
+
+  docs:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-docs:main
+    environment:
+      NODUS_BIND: "0.0.0.0:3006"
+      NODUS_DOCS_GRPC_BIND: "0.0.0.0:3007"
+
+  propagator:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-propagator:main
+    environment:
+      NODUS_BIND: "0.0.0.0:3008"
+      NODUS_PROPAGATOR_GRPC_BIND: "0.0.0.0:3009"
+
+  sync-provider:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-sync-provider:main
+    environment:
+      NODUS_SYNC_PROVIDER_BIND: "0.0.0.0:3010"
+      NODUS_SYNC_FULL_POLICY: "allowlist"
+    networks:
+      - edge
+      - internal
+
+  sync-listener:
+    <<: *backend-common
+    image: ghcr.io/nodus-social/nodus-backend-sync-listener:main
+    environment:
+      NODUS_TELEMETRY_BIND: "0.0.0.0:3104"
+
+  web:
+    image: ghcr.io/nodus-social/nodus-web:main
+    restart: unless-stopped
+    environment:
+      NODUS_LISTEN: "0.0.0.0:8080"
+      NODUS_ASSET_DIR: "/srv/nodus"
+      NODUS_INSTANCE_HOST: "nodus.example"
+      NODUS_BASE_URL: "https://nodus.example"
+      NODUS_HYDRATE_URL: "http://api:3000"
+      NODUS_TRY_HYDRATE: "1"
+    networks:
+      - edge
+      - internal
 ```
 
-## The 10 Published Backend Role Images
+<Aside type="caution" title="Shared media storage and replica-aware limits">
+  - Every `api` and `media` replica must mount the **same** `media-data` volume (or shared filesystem/NFS) so variant reads and uploads stay consistent across replicas.
+  - Inbound rate limits and outbound fetch budgets are process-local today. With 2 `api` replicas, effective fleet rate is `2×` the per-process setting — divide per-process env values accordingly or add edge limits in Caddy.
+  - Add Caddy's internal subnet (and `web`'s address/CIDR) to `NODUS_TRUSTED_PROXIES` and `NODUS_INTERNAL_SOURCES` on every `api` replica. See [3.3 Security & Abuse Hardening](../security-hardening/).
+</Aside>
 
-| Role | Image | Default Bind | Responsibility |
-| --- | --- | --- | --- |
-| `api` | `nodus-backend-api` | `0.0.0.0:3000` | Mastodon/Misskey/Nodus APIs, OAuth/OIDC, ActivityPub inbox/outbox, live streams, backfill. |
-| `media` | `nodus-backend-media` | `0.0.0.0:3003` | Serves media blobs and `ffmpeg`/`ffprobe` variants. |
-| `feed` | `nodus-backend-feed` | `0.0.0.0:3000` | Recommendation and browse feed service surface. |
-| `scan` | `nodus-backend-scan` | Control gRPC | Media/content scanner sweep worker. |
-| `prune` | `nodus-backend-prune` | Control gRPC | Hourly retention: orphaned media, tombstones, link previews, remote status TTL, and 7-day `sync_event` compaction. |
-| `calc` | `nodus-backend-calc` | Control gRPC | Recommender crawling, similarity, and ranking loop. |
-| `docs` | `nodus-backend-docs` | `:3006` / gRPC `:3007` | Push-based OpenAPI aggregator and Swagger UI. |
-| `propagator` | `nodus-backend-propagator` | `:3008` / gRPC `:3009` | Internal micro-batched SSE/gRPC event propagator. |
-| `sync-provider` | `nodus-backend-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) HTTP/SSE/WS provider with serialize-once fan-out. |
-| `sync-listener` | `nodus-backend-sync-listener` | Control gRPC | Nodus Sync Protocol v1 subscriber worker with lease renewal, gap recovery, and dedup reconciliation. |
+**Note on `nodus-web` separation:** In resource-constrained multi-host deployments (for example, keeping `nodus-backend` containers on one LXC and Caddy + `nodus-web-server` on an edge LXC), omit the `web` service from the backend Compose file and run `nodus-web-server` via systemd on the edge host. See [2.3 Umbrella Binary & Systemd](../umbrella-and-systemd/) and [4.1 Upgrades, Migrations & Atomic SSR Swaps](../operations/).
+
+**Next:** [2.3 Umbrella Binary & Systemd →](../umbrella-and-systemd/)

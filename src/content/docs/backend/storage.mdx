@@ -1,24 +1,110 @@
 ---
-title: Storage & Migrations
-description: Single SQL seam inside crates/store, key migrations 0001–0097, and AP/NSP delivery deduplication.
+title: 2.1 The SQL Seam, ULIDs & Materialized Timelines
+description: Single SQL seam in crates/store, Crockford Base32 ULIDs, two-lane materialized home timelines, SQL-backed pagination, and Valkey invalidation.
 ---
 
-All SQL statements and transactions live inside `nodus-backend/crates/store/` (`INV-BE-02`). API handlers call typed store functions rather than naming tables directly.
+import { Aside } from "@astrojs/starlight/components";
 
-## Notable Recent Migrations
+PostgreSQL owns every piece of durable state in `nodus-backend` except media blobs (which are content-addressed in object storage by `sha256(digest)`). This chapter explains how `crates/store` isolates SQL, why IDs are ULIDs, how home timelines scale past celebrity accounts, and how Valkey accelerates reads without becoming a source of truth.
 
-| Migration | Purpose |
-| --- | --- |
-| `0086_invites_and_oidc.sql` | Account invitations, approvals, and custom OIDC provider state. |
-| `0087_translations.sql` | Prunable Postgres cache for translated HTML pieces. |
-| `0088_session_security.sql` | Privacy-preserving session IP profile & suspicious-revocation risk analysis. |
-| `0089_account_graph_backfill.sql` | Persistent `(account_id, kind, next_cursor, completed_at)` cursor state. |
-| `0093_feed_groups.sql` | Public/private `feed_group` spaces and member roles. |
-| `0094_status_boost_graph.sql` | Native graph recording who boosted which status. |
-| `0095_account_avatar_decorations.sql` | Avatar decoration metadata on accounts. |
-| `0096_account_social_features.sql` | Roles/badges, `isCat`, and online status fields. |
-| `0097_nodus_sync_protocol.sql` | `sync_meta`, `sync_entity_version`, `sync_event`, `sync_lease`, `sync_subscription`, and `sync_remote_version`. |
+## The Single SQL Seam (`INV-BE-02`)
 
-## Outbound Queue & AP Suppression
+`nodus-backend/crates/store/` is the **only** crate in the instance server that opens a `PgPool`, owns SQLx migrations, and writes SQL referencing tables directly.
 
-`crates/store/src/delivery.rs` persists every outbound ActivityPub activity before network I/O. `ap_scope_for_activity` maps only **public** `Create`/`Update`/`Delete` activities to NSP scopes; control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and non-public posts always stay on ActivityPub. When `sync::suppressed_ap_hosts` finds an active `suppress_ap_push` lease covering that scope, redundant pushes to that host are skipped (fail-open on transient DB errors).
+- `crates/core` holds pure domain logic (IDs, visibility rules, pagination arithmetic, `BIG_ACCOUNT_THRESHOLD`) with **no I/O and no async**.
+- `crates/api`, `crates/federation`, and `crates/auth` call typed async functions exposed by `crates/store` modules (`accounts`, `statuses`, `delivery`, `sync`, `translations`, `link_previews`, `invalidate`, and others).
+- When an API mutation touches more than one table, the store exposes a single transactional helper so partial state cannot leak on error or crash.
+
+## Crockford Base32 ULIDs
+
+Every local entity uses a **26-character lowercase Crockford Base32 ULID**, generated in-process with a monotonic counter inside the same millisecond (`crates/core/src/id.rs`).
+
+Why ULIDs instead of Postgres `BIGSERIAL` or UUIDv4?
+
+- **Creation order equals lexicographic order.** `id > $cursor ORDER BY id` implements `since_id` pagination accurately without a secondary timestamp index.
+- **Zero coordinator contention.** Any API replica or worker can mint IDs independently without hitting a sequence.
+- **Chronological backfill placement.** Remote statuses ingested during profile backfill can mint ULIDs dated to their original `published` timestamp, keeping paged profiles strictly chronological.
+- **Opaque to clients.** Nothing outside `crates/core/src/id.rs` parses ULID internals.
+
+Remote objects preserve their origin server's canonical URI (`status.uri`, unique) as their federation identity, while local statuses leave `uri NULL`.
+
+## Two-Lane Materialized Home Timelines
+
+Computing a home timeline by joining `follow` and `status` on every read is wasteful when reads vastly outnumber writes. Conversely, fanning out every post from an account with 100 000 followers creates a 100 000-row write spike.
+
+Nodus uses **two lanes**, controlled by one constant in `crates/core`: **`BIG_ACCOUNT_THRESHOLD = 50_000`**.
+
+| Author Follower Count | Lane | Mechanism |
+| --- | --- | --- |
+| `< 50 000` | Materialised | Inserts `timeline_entry(kind = 'home')` for each follower in batches |
+| `>= 50 000` | Merged at read | Skips fan-out; `GET /timelines/home` unions materialised rows with `status WHERE account_id IN (followed big accounts) AND id < cursor` |
+
+When an account crosses the threshold, existing `timeline_entry` rows remain valid; the reader deduplicates by `status_id`, so posts are never doubled or dropped during the transition.
+
+Global timelines (`public` and `tag`) are **not** materialized per user — they query `status` directly using the `(visibility, created_at DESC)` index.
+
+## SQL-Backed Profile Filtering, Sorting & Pagination
+
+Profile timelines and follower/following lists push filtering, sorting, and pagination straight into Postgres rather than loading large arrays into Rust memory:
+
+### Profile Statuses (`account_statuses_page`)
+
+`GET /api/v1/accounts/:id/statuses` delegates to `nodus_server_store::statuses::account_statuses_page`:
+
+- **SQL filters:** `only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, and `pinned` (default visibility restricted to `public`/`unlisted` and respecting `feed_group`, `domain_pause`, and `remote_moderation` suspensions).
+- **Sort orders:** `newest` (keyset `max_id` / `since_id` on ULID `s.id`), plus `oldest`, `liked`, and `boosted`.
+- **Cursor switching:** When `sort != ProfileSort::Newest` or an explicit `offset:` cursor is passed, the query switches seamlessly to offset-based pagination so `liked` and `boosted` sorts stay deterministic without missing ties.
+
+### Followers & Following (`follow_page_filtered`)
+
+`GET /api/v1/accounts/:id/{followers,following}` delegates to `nodus_server_store::accounts::follow_page_filtered`:
+
+- **Search & filters:** `q` text matching and relationship/origin filter (`all`, `mutuals`, `follows_you`, `you_follow`, `local`, `remote`).
+- **Sorting & cursors:** SQL-backed sort orders paired with keyset or `offset:` cursors.
+- **Unauthenticated safety:** Viewer-relative filters (`follows_you`, `you_follow`) return empty pages immediately when `viewer` is `None`.
+
+On the frontend, both endpoints paginate by `10` items while keeping filter bars mounted and displaying real account totals.
+
+## Optional Valkey Home Timeline Fan-Out & Invalidation
+
+Setting **`NODUS_VALKEY_URL`** activates an optional Valkey sorted-set cache (`crates/api/src/home.rs` and `crates/store/src/invalidate.rs`). Leaving it unset keeps every read on SQL with zero overhead.
+
+```mermaid
+flowchart LR
+  POST["POST /statuses / DELETE"]
+  PG["Postgres (authoritative)"]
+  VAL["Valkey home:account_id"]
+  INV["ValkeyInvalidator queue"]
+  PUB["Pub/Sub nodus:invalidate"]
+  R2["Other API Replicas"]
+
+  POST --> PG
+  POST --> VAL
+  POST --> INV
+  INV --> PUB
+  PUB --> R2
+  R2 -.->|"idempotent ZREM"| VAL
+```
+
+Key design choices:
+
+| Parameter | Default | Purpose |
+| --- | --- | --- |
+| Key shape | `home:{account_id}` | Sorted set of status IDs scored by ULID millisecond timestamp |
+| `NODUS_HOME_CAP` | `400` | Trimmed oldest-first in the same pipeline as writes; no TTL |
+| `NODUS_HOME_SHARDS` | `1` (`1..=64`) | Rendezvous hashing over `home-0...home-n` so all replicas agree |
+| `NODUS_HOME_SHARD_URLS` | single URL | Optional comma-separated shard URLs (must match shard count) |
+| `NODUS_VALKEY_CHANNEL` | `nodus:invalidate` | Cross-replica JSON invalidation envelope (`{"account_id","kind":"home","id"}`) |
+| `PIPELINE_BATCH` / `CACHE_DEADLINE` / `FANOUT_BUDGET` | `500` / `1 s` / `2 s` | Bounds every Redis round trip and write fan-out |
+
+### Fire-and-Forget Invalidation & Safe Fallback
+
+Deletes and moderation hides call `home::hide`, which issues `ZREM` locally and pushes keys onto `ValkeyInvalidator`'s bounded queue (`256` batches). If Valkey is down or saturated, mutations **never block**: the worker drops with a warning and reconnects with `1 s -> 30 s` backoff. Every replica subscribes to `nodus:invalidate` and re-applies `ZREM` idempotently.
+
+<Aside type="tip" title="Measured Trade-Off">
+  `home::page` falls back to `statuses::home_page` whenever `NODUS_VALKEY_URL` is unset, the set is empty, the 1 s deadline expires, or the reader follows a `>= 50_000`-follower account. On a 1 000-follower debug benchmark (`crates/api/tests/home_fanout_timings.rs`), Valkey moves ~13–18 ms p50 onto the create path (`+7 ms` for the push itself) and keeps reads comparable (~19 ms p50) because hydration dominates — meaning it shines most on high-read, large-follower instances under Postgres pressure.
+</Aside>
+
+Note that SSE streaming is **not** replicated through this channel; `EventSource` clients remain pinned to one replica while Valkey makes timeline *reads* consistent across replicas.
+
+Next: [2.2 Schema Evolution & Key Tables](../migrations-and-schema/).

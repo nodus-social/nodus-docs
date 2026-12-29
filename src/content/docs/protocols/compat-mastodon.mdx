@@ -1,0 +1,104 @@
+---
+title: "3.2 Mastodon Backfill, Delete Reconciliation & Politeness"
+description: "Keeping Mastodon, Pleroma, and generic ActivityPub peers accurate without NSP: OrderedCollection walking, first-10 sync fetch, resumable account_graph_backfill cursors, delete reconciliation, and per-host politeness budgets."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Mastodon, Pleroma, Akkoma, and most classic Fediverse servers expose neither NSP v1 nor Misskey's `POST /api/users/*` endpoints. To keep unfollowed profiles, follower lists, threads, and deletions accurate against those peers—**without** ever acting like an abusive scraper—Nodus combines fast first-page fetches, resumable SQL-backed cursors, careful delete reconciliation, and strict per-host politeness limits.
+
+## ActivityPub `OrderedCollection` Walking & First-10 Sync Fetch
+
+When a user opens an unfollowed remote Mastodon profile, followers list, or following list, Nodus never blocks the request waiting for thousands of pages:
+
+- **Synchronous first page is strictly capped at 10 items:**
+  - `SYNC_MAX_PAGES = 1`
+  - `SYNC_MAX_ITEMS = 10` (ActivityPub `OrderedCollection`)
+  - `MISSKEY_SYNC_LIMIT = 10` (Misskey native first load)
+  - `GRAPH_BUDGET = 6s` wall-clock cap on the initial synchronous fetch.
+- **Exact totals without rewriting unknown counts:** public `totalItems` values are stored when readable, but a `403` or `404` on a hidden collection leaves the stored total unknown instead of overwriting it to `0`.
+- **Local-domain safety:** when resolving follower/following URIs that point back to Nodus's own domain, Nodus resolves them via `accounts::by_handle(pool, username, None)` instead of calling `upsert_remote`.
+- **Signal to the client:** while a detached background walk is still paging through the rest of the graph, API responses emit the HTTP header:
+
+```text
+x-nodus-backfill: pending
+```
+
+That header lets `nodus-web` render accurate loaded counts (e.g., `10 of 3338 loaded`) alongside pure skeleton rows rather than pretending the list only has 10 accounts.
+
+## Resumable `account_graph_backfill` Cursors (`INV-FED-02`)
+
+Graph backfill progress persists in Postgres inside `account_graph_backfill`:
+
+| Column | Role |
+| --- | --- |
+| `account_id` | Target remote account identifier |
+| `kind` | `followers` or `following` |
+| `next_cursor` | Exact ActivityPub collection page URL or Misskey `untilId` token to resume from |
+| `completed_at` | `NULL` until the **entire** initial walk has reached the final page |
+
+Because cursors live in Postgres, process restarts, deploys, and `429`/`503` cooldown pauses resume cleanly from the last committed page instead of restarting from page 1.
+
+<Aside type="caution" title="Never diff-stop before completed_at IS NOT NULL (INV-FED-02)">
+  Once an account's entire graph has been fetched once, incremental refreshes can stop early when they hit rows already known locally (*diff-stopping*). **Before `completed_at IS NOT NULL`, diff-stopping is strictly forbidden.** If a user happened to follow or encounter 5 accounts near the top of a 3,000-follower list, stopping on the first known row would permanently truncate the remaining 2,995 followers!
+</Aside>
+
+### Lifecycle of a Resumable Graph Walk
+
+| Phase | `next_cursor` | `completed_at` | Diff-Stop Allowed? | Response Header |
+| --- | --- | --- | --- | --- |
+| Cold first page (10 items) | Page 2 URL or `untilId` | `NULL` | **No** | `x-nodus-backfill: pending` |
+| Background burst in progress | Last committed cursor | `NULL` | **No** | `x-nodus-backfill: pending` |
+| Paused on `429`/`503` cooldown | Preserved unchanged | `NULL` | **No** | `x-nodus-backfill: pending` |
+| Initial walk exhausted | `NULL` | Set to UTC timestamp | **Yes** | *(header omitted)* |
+
+## Outbox-Window & Thread `404`/`410` Delete Reconciliation
+
+Without NSP v1, unfollowed remote servers never push `Delete` activities when a cached post disappears. Nodus closes that gap opportunistically during normal reads using two conservative, false-positive-safe checks:
+
+### 1. Outbox-Window Delete Reconciliation (`crates/api/src/backfill/outbox/ingest.rs`)
+
+Whenever a complete outbox page arrives for a remote author, Nodus compares the IDs returned on that page against locally cached statuses whose `created_at` falls strictly inside that page's timestamp window:
+
+- **Page 1 grace window (`RECONCILE_FIRST_PAGE_GRACE_SECS = 60`):** notes created within the last 60 seconds are excluded from deletion checks so a brand-new post still propagating or arriving via inbox cannot be falsely deleted.
+- **Older pages:** require at least **2 dated notes** anchoring the page window before treating an absent cached note inside that range as deleted.
+- Any confirmed missing note is deleted locally and immediately emits `live::status_deleted(...)` so open timelines drop it.
+
+### 2. Focal Thread `404` / `410` / `Tombstone` Reconciliation (`crates/api/src/backfill/thread/mod.rs`)
+
+Whenever a user opens a cached remote thread (up to `MAX_REQUESTS = 60` thread fetch calls) and the origin host answers HTTP **`404 Not Found`**, HTTP **`410 Gone`**, or an ActivityStreams **`Tombstone`** for the focal URI:
+
+- Nodus deletes the cached remote status via `statuses::delete_remote(pool, focal_uri, &row.account_id)`.
+- Open clients receive `live::status_deleted(...)` immediately instead of keeping a dead post cached.
+- Transient errors (`429`, `5xx`, timeouts) **never** delete cached content—only authoritative absence answers do.
+
+## Per-Host Politeness Budgets (`INV-FED-01`)
+
+Aggressive parallel crawling hurts small volunteer-run Fediverse instances and gets your domain rate-limited or defederated. Every background walker in `crates/api/src/backfill/graph.rs` enforces hard per-host limits:
+
+| Constant | Value | Enforcement |
+| --- | --- | --- |
+| **`HOST_BG_LOCKS`** | **1 active walk / host** | Per-host `tokio::sync::Mutex<()>` serializes background graph walks so two popular profiles on the same server never pile up concurrently. |
+| **`BG_PAGE_DELAY`** | **`1200ms`** (~0.83 req/s) | Mandatory sleep between consecutive background collection pages. |
+| **`BG_MAX_PAGES`** | **`30` pages / burst** | Bounds each background burst so one huge account yields fairly to others. |
+| **`BG_MAX_ITEMS`** | **`5000` items** | Cap on ActivityPub actor URIs resolved per background walk. |
+| **`BG_BUDGET`** | **`300s`** | Wall-clock cap per background burst. |
+| **`MAX_CONCURRENCY`** | **`2` concurrent fetches** | Limits parallel uncached ActivityPub actor fetches per page. |
+| **`ACTOR_FETCH_DELAY`** | **`250ms`** | Polite pause between uncached ActivityPub actor lookups. |
+| **`GRAPH_TTL`** | **`5 minutes`** | Cache window before re-querying a remote graph collection. |
+| **`MIN_COOLDOWN_SECS` / `MAX_COOLDOWN_SECS`** | **`30s` ..= `900s`** | Clamps `Retry-After` on HTTP **`429`** / **`503`** responses (also mirrored in `sync-listener` via `RETRY_AFTER_MIN_SECS` / `RETRY_AFTER_MAX_SECS`). |
+
+<Steps>
+1. **Receive `429` or `503`:** parse numeric `Retry-After` header (falling back to a default cooldown if missing or unparseable).
+2. **Clamp politely:** bind the pause to `30s..=900s` (`INV-FED-01`) so neither a `0s` header nor a misconfigured multi-day header breaks federation.
+3. **Record host-wide cooldown:** `HOST_COOLDOWN` blocks further background walks against that host until the deadline expires—never extending downward if a longer cooldown is already active.
+4. **Preserve cursor:** `account_graph_backfill.next_cursor` stays intact so the next run picks up cleanly at the exact page that paused.
+</Steps>
+
+<Aside type="tip" title="How every layer fits together">
+  You now have the full toolkit: ActivityPub push, NSP v1 Level 2, NSP v1 Level 1, Misskey Native Hybrid, and polite Mastodon backfill. Page **3.3** shows how Nodus negotiates the single best strategy per remote host dynamically—and bridges directly into Chapter 4's machine-checked XML wire contracts.
+</Aside>
+
+---
+
+**Next:** [3.3 Peer Negotiation & Cross-Protocol Coexistence →](../advanced-federation/)

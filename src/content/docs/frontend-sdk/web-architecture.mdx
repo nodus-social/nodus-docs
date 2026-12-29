@@ -1,13 +1,135 @@
 ---
-title: nodus-web SSR & Core-First CSR
-description: Leptos SSR/CSR architecture, #nodus-page hydration islands, 0 ms prefetching, and zero passive loading banners.
+title: "3.1 Core-First SSR, JSON Islands & Instant Prefetch"
+description: How nodus-web pairs Leptos SSR with #nodus-page JSON hydration islands, adopt_pending(), 0 ms warm prefetching, NAV_SEQ cancellation, and zero passive loading banners.
 ---
 
-Both signed-in and signed-out SSR render local and remote threads (`/@user@host/{id}`) and profiles (`/@user@host`), emitting `#nodus-page` JSON islands covering `home`, `local`, `federated`, `thread`, `account`, `public_account`, `notifications`, `conversations`, `lists`, `scheduled`, `directory`, `search`, `favourites`, and `bookmarks`.
+import { Aside, Steps } from "@astrojs/starlight/components";
 
-1. **Before mount:** `crates/web-client/src/state/bridge/seed.rs` runs `adopt_pending()` to populate `PUBLIC_STATUS`, `PUBLIC_ACCOUNT`, `THREAD_CONTEXT`, and the SDK store before Leptos hydrates.
-2. **Warm navigation (0 ms):** `crates/web-client/src/router/prefetch.rs` commits cached entities synchronously (including Feed `PostItem`s via `cache_feed_posts`).
-3. **Cold navigation (bounded 2.5 s):** Fetches *only* the core entity with stale-click cancellation (`NAV_SEQ`) before swapping routes.
-4. **Pagination by 10:** Pure `aria-hidden="true"` `StatusCardSkeletonList` / `AccountRowSkeletonList` placeholders (`data-skeleton="account"`) during cold/backfill SSR, never-unmounting filter bars, and real totals (e.g. `10 of 3338 loaded`).
+`nodus-web` combines two Rust crates — **`nodus-web-server`** (native Axum + Leptos SSR) and **`nodus-web-client`** (`wasm32-unknown-unknown` Leptos CSR) — to deliver immediate server-rendered HTML with **zero** passive `"Loading…"` transition banners.
 
-Do not add passive `"Loading thread…"`, `"Loading replies…"`, `"Loading older posts…"`, or `"Loading followers…"` transition banners (`INV-WEB-01`).
+## Request-to-Hydration Lifecycle
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant S as SSR Server
+  participant A as nodus-api
+  participant W as WASM Client
+  participant K as SDK Store
+  B->>S: GET /@alice@host/123
+  S->>A: Fetch core entity
+  A-->>S: JSON payload
+  S-->>B: HTML + #nodus-page
+  Note over B, W: First byte paints post
+  B->>W: Boot + parse island
+  W->>K: adopt_pending()
+  W-->>B: Hydrate (no refetch)
+```
+
+<Steps>
+  1. **Session cookie stays server-only:** `nodus_session` is `HttpOnly; Secure; SameSite=Lax` and holds an opaque pointer into `/var/lib/nodus/sessions.json` (`0600`). No HTML response or script tag can leak the bearer token.
+  2. **Both signed-in and signed-out SSR paint real content:** local and remote threads (`/@user@host/{id}`) and profiles (`/@user@host`) render full markup on the server instead of shipping a blank spinner shell.
+  3. **JSON island emitted alongside markup:** the document embeds `<script type="application/json" id="nodus-page">{...}</script>` containing the exact data painted above it.
+  4. **Pre-mount adoption:** before Leptos replaces the DOM node, `seed.rs` parses `#nodus-page` into a thread-local `PENDING` slot; during `bridge::init()`, **`adopt_pending()`** seeds `PUBLIC_STATUS`, `PUBLIC_ACCOUNT`, `THREAD_CONTEXT`, and the SDK store.
+  5. **Zero-refetch hydration:** when components mount, `timeline::held(...)` and `pages::read(...)` are already true, so no duplicate network request fires on boot.
+</Steps>
+
+## Supported `#nodus-page` Island Kinds
+
+`crates/web-client/src/state/bridge/seed.rs` adopts every island kind painted by `nodus-web-server`:
+
+| Category | Island `which` / `kind` Values | Adopted Into |
+| --- | --- | --- |
+| Timelines | `home`, `local`, `federated` | `AppState::timelines` + `statuses` |
+| Threads | `thread` (local & remote; carries `host`, `route_id`, `status`, `context`, `context_next`, `backfill_pending`) | `PUBLIC_STATUS` + `THREAD_CONTEXT` + SDK store |
+| Profiles (signed-in) | `account` (includes `account`, `relationship`, `statuses`, optional `pinned_statuses`, `tab`) | `PUBLIC_ACCOUNT` + SDK store |
+| Profiles (signed-out / remote) | `public_account` (carries `host`, `segment`, `account`, `statuses`; **no** `relationship`) | `PUBLIC_ACCOUNT` + runtime nav cache |
+| Lists & Inbox | `notifications`, `conversations`, `lists`, `scheduled` | `AppState::pages` (`PageKind::*`) |
+| Discovery & Saved | `directory`, `search` (includes `query`), `favourites`, `bookmarks` | `AppState::pages` (`PageKind::*`) |
+
+<Aside type="note" title="Graceful Cold Fallback">
+  A missing or malformed `#nodus-page` island is never an error. Static deployments and direct CSR routes simply start cold and fetch through the SDK bridge.
+</Aside>
+
+## Core-First CSR Navigation (`router/prefetch.rs`)
+
+Clicking an internal link inside `nodus-web` never drops the reader onto a blank destination page waiting for secondary requests:
+
+1. **Warm cache hit (0 ms synchronous commit):** `prefetch::is_core_ready(&route)` checks whether the core entity is already cached — including statuses in `AppState`, remote statuses in `runtime::public_status`, profiles in `runtime::public_account` / `account_by_handle`, held timelines, held pages, and Feed `PostItem`s cached via **`cache_feed_posts`** (`state/bridge/posts.rs`). On a hit, the route commits **synchronously in the same frame**.
+2. **Cold link (bounded 2.5 s core fetch):** `prefetch::prefetch_core(&route)` fetches **only** the core entity (for example the focal status or profile header), wrapped in `patience(fetch_inner(to), PREFETCH_TIMEOUT)` where `PREFETCH_TIMEOUT = Duration::from_millis(2500)`.
+3. **Stale-click cancellation (`NAV_SEQ`):** every navigation increments thread-local `NAV_SEQ` (`crates/web-client/src/router/mod.rs`). When a slow cold fetch resolves, it compares its captured `seq` against the current `NAV_SEQ`; if the user clicked somewhere else meanwhile, the stale transition is silently discarded.
+4. **Secondary data loads after swap:** replies, follower/following graphs, and further pagination pages load in the background once the core screen is already visible.
+
+## Pagination by `10` & Pure Skeleton Placeholders
+
+- Lists and profiles paginate by **`10`**, keeping initial payloads tiny and scrolling snappy on mobile hardware.
+- During cold loads or active remote backfill (`x-nodus-backfill: pending`), `nodus-web` renders pure **`aria-hidden="true"`** placeholders — **`StatusCardSkeletonList`** and **`AccountRowSkeletonList`** (`data-skeleton="account"`) — so screen readers skip decorative loading shapes.
+- **Filter bars never unmount** while filtered results update, preserving keyboard focus and scroll context.
+- **Real account totals** render directly from the server count (e.g. `10 of 3338 loaded`), never fake approximations.
+
+<Aside type="caution" title="Zero Passive Loading Banners (INV-WEB-01)">
+  Do **not** add passive transition banners or spinners such as `"Loading thread…"`, `"Loading replies…"`, `"Loading older posts…"`, or `"Loading followers…"`. Reserve spinners strictly for **explicit user actions** (sign-in submit, media upload).
+</Aside>
+
+## How the Bridge Connects `nodus-sdk` to Leptos
+
+Leptos 0.8 signals require `Send + Sync`, whereas `nodus-sdk`'s `Handle<T>` values are single-threaded `Rc<RefCell<_>>` for zero-overhead WASM execution. `crates/web-client/src/state/bridge/mod.rs` is the **single seam** connecting them:
+
+```text
+nodus-sdk (Rc<RefCell<T>>)
+    └── Handle::subscribe callback
+            └── bumps RwSignal<u64> revision counter
+                    └── Memo::new reads revision() & slices SDK state
+                            └── Leptos view renders DOM patch
+```
+
+- Views **never** hold their own copy of timelines, accounts, or notifications.
+- `install_reactive_root()` creates long-lived revision signals (such as `EXTENSIONS_REVISION`) **before** the first mount in `boot.rs`, avoiding accidental disposal when the screen that accessed a thread-local first unmounts.
+- Capabilities arrive pre-baked inside `#nodus-page` when SSR renders the document, eliminating an extra `/api/v1/meta` waterfall on first paint.
+
+## Reactive Lifetime Rule (`Alive` Guard & Root Owner)
+
+Two subtle Leptos invariants keep `nodus-web` crash-free across rapid navigation:
+
+1. **Always guard post-`await` signal writes with `Alive`:** writing to a disposed signal after a user navigates away panics inside `reactive_graph` and poisons `js-sys`'s task executor. Wrap post-`await` writes in `alive.if_alive(|| set_x.set(..))`.
+2. **Hoist app-lifetime thread-locals into `boot.rs`:** initializing an `Owner::new_root` lazily mid-render detaches the rest of the component tree from the App owner, causing `provide_context` lookups to vanish. Call `install()` before the first mount.
+
+## SSR Session & Reverse Proxy Configuration
+
+In production (CT 100), `nodus-ssr.service` executes `/usr/local/bin/nodus-server` (`root:root 0755`) and serves static hashed assets from `/srv/nodus/` (`caddy:caddy`):
+
+| Env Var / Route | Default / Order | Role |
+| --- | --- | --- |
+| `NODUS_LISTEN` | `127.0.0.1:8080` | Axum SSR bind address |
+| `NODUS_ASSET_DIR` | `/srv/nodus` | Precompressed Trunk WASM/CSS/JS bundle |
+| `NODUS_SESSIONS` | `/var/lib/nodus/sessions.json` | Mode `0600` server-side session token store |
+| `POST /api/session` | Routed **before** `/api/*` | Verifies token against instance, sets `HttpOnly` `nodus_session` cookie |
+| `DELETE /api/session` | Routed **before** `/api/*` | Removes server session and clears cookie |
+| `POST /public-api/translate` | Served by `nodus-web-server` | Tokenized HTML translation proxy backed by LibreTranslate + Postgres cache |
+| `GET /healthz` | Readiness check | Reports `{"status":"ok","script":...,"stylesheet":...}` |
+
+### Deployment Safety Checklist
+
+When deploying `nodus-web` behind CT 118 / CT 100:
+
+1. Never extract the `nodus-web` Docker image onto CT 118's ~7.8 GB root filesystem.
+2. Stream `/usr/local/bin/nodus-web-server` and `/srv/nodus` via `docker cp` stdout to `hyper:/tmp/nodus-web-extract`.
+3. Atomically swap the binary into `/usr/local/bin/nodus-server` on CT 100 (keeping a timestamped backup) and replace `/srv/nodus`.
+4. Restart `nodus-ssr.service`, verify `active` and clean `journalctl`, prune the image on CT 118, and remove `/tmp/nodus-web-extract`.
+
+### Hairpin NAT Note
+
+The SSR host calls the reader's instance directly (`verify_credentials`, `timelines/home`, thread/profile fetches). If the SSR host and instance share a machine behind Caddy, point the public instance domain to loopback in `/etc/hosts` so token verification succeeds over TLS without hairpinning.
+
+## Summary of Core-First UX Guarantees
+
+| Navigation Case | First Frame | Network Work Before Swap | Passive Banner? |
+| --- | --- | --- | --- |
+| Cold browser load (SSR) | Full painted HTML + `#nodus-page` | `0` client requests on hydration | **No** |
+| Warm CSR link (cached or Feed `PostItem`) | Instant `0 ms` commit | `0` requests | **No** |
+| Cold CSR link | Previous screen stays responsive | Core entity only (`2.5 s` timeout, `NAV_SEQ` guarded) | **No** |
+| Background reply / graph backfill | Core content already visible | `aria-hidden="true"` skeletons (`StatusCardSkeletonList`, `AccountRowSkeletonList`) | **No** |
+
+---
+
+**Next:** [3.2 Mobile Performance & Scroll Stability →](../web-ui-perf/)

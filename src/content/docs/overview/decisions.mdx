@@ -1,33 +1,108 @@
 ---
-title: Approaches & Design Decisions
-description: The architectural principles and trade-offs behind Nodus's SDK, backend, federation, and documentation design.
+title: "3.2 Architectural Decisions & Trade-offs"
+description: "Seven pivotal ADR-style engineering decisions that shape Nodus's SDK, backend, federation, UX, and specification workflow—with candid trade-offs."
 ---
 
-Every major part of Nodus reflects an explicit engineering trade-off:
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
-## 1. Nodus-first protocol model (with thin Mastodon & Misskey adapters)
+Every resilient system is defined less by the features it says *yes* to than by the compromises it names out loud. Below are the **seven pivotal architectural decisions** behind Nodus—written in a compact ADR (Architecture Decision Record) style covering context, decision, upside, and the cost we deliberately accept.
 
-Earlier Fediverse SDKs often model Mastodon's JSON as the core type system and bolt extensions onto the side. Nodus **inverts that**: `nodus-protocol` is the canonical source of truth, and both Mastodon and Misskey are thin adapters inside `nodus-sdk`. That prevents Mastodon's limitations (no reactions, no per-image sensitivity, no SQL filters) from leaking across the entire app while still allowing full compatibility.
+---
 
-## 2. Heavy state machine in the SDK, lightweight UI in the browser
+## ADR 1: Nodus-First `nodus-sdk` With Thin Mastodon & Misskey Adapters
 
-Inspired by **`matrix-rust-sdk`**, `nodus-sdk` owns the `AppState` & `Command` state machine, `LinkedChunk` timelines, LRU caching, `VersionedPersistence`, `WeakSdk` stream sinks, in-flight request deduplication, and offline `SendQueue`. Meanwhile `nodus-web` stays thin: it renders SDK state and delegates filtering, sorting, and pagination (by `10`) to the backend SQL layer instead of pulling thousands of posts into browser RAM.
+- **Context:** Most multi-protocol Fediverse clients start with Mastodon's JSON schema as their internal data model and bolt extensions onto optional side fields. Over time, Mastodon's missing concepts (emoji reactions, per-image sensitivity, avatar decorations, SQL filters, sync versions) leak everywhere and make non-Mastodon servers feel second-class.
+- **Decision:** Invert the hierarchy. **`nodus-protocol`** defines the canonical Nodus domain model and single REST/WS/SSE transport (`NodusInstance<T>`). Both **`nodus-mastodon`** and **`nodus-misskey`** are thin compatibility adapters translating into that canonical contract, while `nodus-web` consumes `nodus-protocol` directly (zero direct `nodus-mastodon` references).
+- **Upside:** New capabilities land once in the canonical SDK. `AppState`, `LinkedChunk`, `SendQueue`, and `VersionedPersistence` work identically across Nodus, Mastodon, and Misskey accounts.
+- **Trade-off accepted:** Adding a new closed `Feature` capability requires updating `nodus_protocol::Feature`, its probed baseline answers for `[nodus, mastodon, misskey]`, and the matching `meta::FEATURES` table—a deliberate three-repo contract edit rather than a quick backend patch.
 
-## 3. Single SQL seam & Rust edition discipline
+---
 
-Inside `nodus-backend`, **all SQL lives in `crates/store`**. API handlers never name database tables directly. `nodus-backend` intentionally remains on Rust edition **2021** while `sdk`, `server-sdk`, `web`, and `recommender` run edition **2024**, with `-D warnings` and `clippy::pedantic` enforced across every CI workflow.
+## ADR 2: Server-Side SQL Filtering & Pagination by `10`
 
-## 4. Splitable role services behind one umbrella binary
+- **Context:** Fetching thousands of statuses or follower rows into browser RAM so JavaScript can filter `only_media` or `mutuals` crushes mobile memory, delays first paint, and produces misleading totals while backfilling.
+- **Decision:** Push filtering, search, and sorting down into PostgreSQL inside `nodus-backend`. `GET /api/v1/accounts/:id/statuses` supports `only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` (`newest`/`oldest`/`liked`/`boosted`), and `offset:` cursors. Follower/following routes support `q`, `filter` (`all`/`mutuals`/`follows_you`/`you_follow`/`local`/`remote`), `sort`, and real totals (`10 of 3338 loaded`). Synchronous remote first-page backfill matches this exact **`10`-item** page size.
+- **Upside:** Bounded memory on both server and phone, fast indexed reads, instant UI feedback, and accurate counts even on massive remote profiles.
+- **Trade-off accepted:** More carefully designed SQL queries and indexes in `crates/store`, plus local fallback filtering in `nodus-mastodon` when talking to older upstream Mastodon servers that do not expose SQL filter flags.
 
-Production scales across 10 focused role images (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`), yet every role is just a library function wrapped by a tiny binary and registered in `services/nodus`. Self-hosters get AIO simplicity; larger operators get horizontal scaling without two diverging codebases.
+---
 
-## 5. Polite hybrid federation graduating to NodusSync (`nodus.sync.v1`)
+## ADR 3: Core-First SSR JSON Islands & Zero Passive Spinners
 
-Pure ActivityPub fails unfollowed profiles and deletes. Rather than hammering remote servers, Nodus fetches only `10` items synchronously, serializes background walks to **1 per host** with `1.2s` delays and `Retry-After` clamping, and reconciles outbox windows. For consenting Nodus instances, **Nodus Sync Protocol v1** eliminates polling altogether with:
+- **Context:** Pure client-side SPAs leave cold links blank behind JS downloads and `"Loading…"` walls. Conversely, naive SSR that waits for every secondary reply, follower count, and recommendation panel stalls TTFB (Time to First Byte).
+- **Decision:** Render **core entities first** on both signed-in and signed-out SSR routes, emitting structured `#nodus-page` JSON islands (`home`/`local`/`federated`, `thread`, `account`, `public_account`, `notifications`, `conversations`, `lists`, `scheduled`, `directory`, `search`, `favourites`, `bookmarks`). `nodus-web-client` adopts `#nodus-page` before mount (`adopt_pending()`). Warm route clicks commit in **0 ms** from cache; cold client clicks fetch only the core entity (bounded to **2.5 s** with `NAV_SEQ` stale-click cancellation). Cold gaps use `aria-hidden="true"` skeletons—never passive `"Loading…"` banners.
+- **Upside:** Fast perceived speed, strong link previews/SEO on public threads and profiles, and zero layout shifts on hydration.
+- **Trade-off accepted:** Running a lightweight `nodus-web-server` SSR process alongside the API (in addition to static WASM assets) and maintaining a strict hydration contract so newly scrolled cards never double-mount.
 
-- **Level 1 (`dedup`)** stateless SHA-256 bucket reconciliation (no event log required).
-- **Level 2 (`stream`)** serialize-once multiplexed SSE/WebSocket fan-out, global 3 s `interactions` coalescing, 7-day retention, and `suppress_ap_push` deduplication against ActivityPub.
+---
 
-## 6. Hybrid docs: Markdown for prose, XML for machine-checked contracts
+## ADR 4: Single SQL Seam (`crates/store`), 10 Splitable Roles & `nodus` Umbrella Binary
 
-Narrative guides live in **Astro Starlight MDX** (fast search, syntax highlighting, tabs, readable on GitHub). Pure wire contracts, exchange rules, and invariants stay in **strict XML** (`spec/*.xml`), compiling to both Starlight reference pages and **`protocol.json`**, which Rust tests in `server-sdk` and `nodus-backend` assert against directly so docs and code cannot drift.
+- **Context:** Spreading SQL queries across HTTP handlers, workers, and federation code makes schema migrations treacherous. Splitting into 10 microservices on day one, on the other hand, punishes small self-hosters with operational complexity.
+- **Decision:** Enforce **`crates/store`** as the sole crate that names database tables and opens `PgPool`. Structure domain services behind clean traits/protobuf contracts so they run in-process inside the single **`nodus` umbrella binary** by default, yet deploy seamlessly as **10 specialized role images** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`) with PostgreSQL `FOR UPDATE SKIP LOCKED` as the durable queue.
+- **Upside:** Easy day-one hosting (`nodus-aio` or single binary), crisp migration audits, and horizontal scaling without rewriting code. The service-boundary architecture reserves `--ipc=grpc` (Unix-socket gRPC) as the target CI contract mode alongside today's explicit gRPC URLs (`NODUS_DOCS_GRPC_URL`, `NODUS_PROPAGATOR_GRPC_URL`).
+- **Trade-off accepted:** Maintaining protobuf definitions and thin in-process/gRPC adapters per domain boundary, plus one-way crate discipline in every PR.
+
+---
+
+## ADR 5: Rust 2021 for `nodus-backend` vs. Rust 2024 for SDK, Server-SDK, Recommender & Web
+
+- **Context:** Newer Nodus workspaces (`nodus-sdk`, `nodus-server-sdk`, `nodus-recommender`, `nodus-web`, `nodus-aio`) were authored cleanly on Rust edition **2024**. Meanwhile, `nodus-backend` carries a larger, battle-tested backend surface pinned to Rust edition **2021**.
+- **Decision:** Keep **`nodus-backend` on Rust edition 2021** intentionally (no `let` chains like `if let ... && ...`; use nested `if let`), while enforcing uniform workspace-wide rigor (`warnings = { level = "deny" }`, `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, and keeping `#[cfg(test)] mod tests` at file bottoms) across *every* repository.
+- **Upside:** Avoids churn and risky broad syntax rewrites across the largest backend codebase while letting newer crates adopt modern Rust 2024 ergonomics immediately.
+- **Trade-off accepted:** Contributors switching between `nodus-backend` and sibling repos must keep edition differences in mind—documented right in `AGENTS.md` and caught instantaneously by CI.
+
+---
+
+## ADR 6: Layered Federation — ActivityPub → NSP v1 → Misskey/Mastodon Compatibility
+
+- **Context:** Replacing ActivityPub outright would isolate Nodus from the entire Fediverse. Relying *only* on push-only ActivityPub leaves unfollowed profiles sparse, misses deletions, and wastes bandwidth refetching unchanged entities.
+- **Decision:** Layer three cooperative protocols cleanly:
+  1. **ActivityPub baseline** for universal interoperability across every Fediverse server.
+  2. **Polite hybrid Misskey/AP compatibility** (`10`-item sync first page, persisted `account_graph_backfill`, 1 active walk/host, `1.2s` delay, `Retry-After` clamping `30s..=900s`, shared single-WebSocket live remote timelines).
+  3. **Nodus Sync Protocol v1 (`nodus.sync.v1`)** for consenting peers—offering Level 1 stateless SHA-256 `dedup` reconciliation and Level 2 `stream` (leases, 7-day `sync_event` log, global 3 s `interactions` coalescing, HTTP/3-preferred SSE/WS, and `suppress_ap_push` deduplication for public scopes covered by an active lease). Non-public statuses never appear in NSP logs, snapshots, or reconciliation endpoints.
+- **Upside:** Immediate compatibility with today's Fediverse *plus* dramatic bandwidth savings and real-time consistency between Nodus peers.
+- **Trade-off accepted:** Higher implementation discipline around AP ↔ NSP deduplication (`_nodus_sync_version` stale-overwrite guards) and strict visibility filtering across both paths.
+
+---
+
+## ADR 7: Machine-Checked XML Wire Specs Verified in Rust Tests
+
+- **Context:** Hand-maintained Markdown API specs inevitably drift from code. Once docs disagree with serialization structs, implementers waste days debugging invisible mismatches.
+- **Decision:** Split documentation by purpose. Narrative prose, guides, and tutorials live in **Astro Starlight MDX**. Normative wire contracts, exchange sequences, and protocol invariants live in **strict XML (`spec/*.xml`)**, compiled into both Starlight reference pages and **`protocol.json`**. Rust tests in `nodus-server-sdk` and `nodus-backend` load and assert directly against `protocol.json`.
+- **Upside:** Docs and implementation cannot silently drift apart. Every invariant in the reference matrix links directly to executable verification.
+- **Trade-off accepted:** Slightly stricter authoring workflow when changing NSP wire types (edit XML, regenerate `protocol.json`, satisfy Rust assertions)—a tiny upfront cost that prevents costly interop bugs later.
+
+---
+
+## Where to Go Next
+
+You have completed **Book 1: About Nodus**. Pick the next book that matches what you want to build or run:
+
+<CardGrid>
+  <Card title="Continue to Book 2: Server Hosting" icon="setting">
+    Ready to launch an instance with `nodus-aio`, compose multi-role
+    containers, configure TLS/ingress, and run safe upgrades? Start at
+    **[Book 2: Server Hosting](../../hosting/)**.
+  </Card>
+  <Card title="Book 3: Protocols" icon="document">
+    Dive into ActivityPub, Misskey hybrid backfill, **Nodus Sync Protocol v1**,
+    and the XML wire contracts in **[Protocols](../../protocols/)**.
+  </Card>
+  <Card title="Book 4: Backend Development" icon="laptop">
+    Explore workspace rules, service crates, SQL storage/migrations, media,
+    auth security, and the recommender in
+    **[Backend Development](../../backend/)**.
+  </Card>
+  <Card title="Book 5: Frontend, APIs & SDK" icon="puzzle">
+    Build clients with `nodus-sdk`, inspect HTTP/SSE/WS endpoints, and study
+    `nodus-web` SSR/WASM performance in
+    **[Frontend, APIs & SDK](../../frontend-sdk/)**.
+  </Card>
+</CardGrid>
+
+<Aside type="tip" title="Contributing to Nodus">
+  Before opening pull requests across the superproject, double-check the
+  upstream push order (`sdk/` and `server-sdk/` before downstream repos) and
+  local CI checks outlined in **[Book 4: Backend Development](../../backend/)**.
+</Aside>

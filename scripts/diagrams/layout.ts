@@ -12,14 +12,14 @@
 
 import type { Diagram, DiagramEdge, DiagramNode } from "./types.ts";
 
-/** Advance of one monospace character in a `12px` node box label. */
-const BOX_ADVANCE = 8;
-/** Advance of one monospace character in an `11px` edge caption. */
-const CAP_ADVANCE = 7;
+/** Advance of one monospace character in a `14px` node box label. */
+const BOX_ADVANCE = 9;
+/** Advance of one monospace character in a `13px` edge caption. */
+const CAP_ADVANCE = 8;
 /** Vertical pitch between wrapped lines inside a figure box. */
-const BOX_LINE_HEIGHT = 16;
+const BOX_LINE_HEIGHT = 18;
 
-/** Wrapped text width in pixels (`12px` monospace box label). */
+/** Wrapped text width in pixels (`14px` monospace box label). */
 export function textWidth(text: string): number {
   let widest = 0;
   for (const line of text.split("\n")) {
@@ -28,7 +28,7 @@ export function textWidth(text: string): number {
   return widest;
 }
 
-/** Width of an `11px` monospace edge caption. */
+/** Width of a `13px` monospace edge caption. */
 function captionWidth(text: string): number {
   return text.length * CAP_ADVANCE;
 }
@@ -124,9 +124,9 @@ export function layout(diagram: Diagram): Layout {
 }
 
 /** Height of a participant box and of one message row. */
-const HEADER = 36;
-const ROW = 48;
-const NOTE = 36;
+const HEADER = 40;
+const ROW = 52;
+const NOTE = 40;
 const GAP = 56;
 const SELF = 32;
 
@@ -322,9 +322,9 @@ function captionBox(caption: Caption, pad = 2): Box {
   const w = captionWidth(caption.text);
   return {
     x: captionLeft(caption) - pad,
-    y: caption.y - 11 - pad,
+    y: caption.y - 13 - pad,
     w: w + pad * 2,
-    h: 14 + pad * 2,
+    h: 16 + pad * 2,
   };
 }
 
@@ -359,8 +359,8 @@ function extent(
 function wrappedNodeHeight(label: string, shape: DiagramNode["shape"]): number {
   if (shape === "initial" || shape === "final") return 24;
   const lineCount = Math.max(1, label.split("\n").length);
-  if (shape === "diamond") return Math.max(48, lineCount * BOX_LINE_HEIGHT + 34);
-  return Math.max(34, lineCount * BOX_LINE_HEIGHT + 18);
+  if (shape === "diamond") return Math.max(52, lineCount * BOX_LINE_HEIGHT + 36);
+  return Math.max(38, lineCount * BOX_LINE_HEIGHT + 20);
 }
 
 function wrappedNodeWidth(label: string, shape: DiagramNode["shape"]): number {

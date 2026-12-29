@@ -1,12 +1,140 @@
 ---
-title: Frontend, APIs & SDK Overview
-description: Guide to Nodus client API surfaces, nodus-sdk, and the nodus-web Leptos SSR/CSR frontend.
+title: "1.1 From Wire API to Rendered Pixel"
+description: How requests, events, and state flow through nodus-backend, nodus-protocol, nodus-sdk, and nodus-web — and why each layer owns strictly one concern.
 ---
 
-Whether you are calling Nodus over HTTP, building a native/WASM client with `nodus-sdk`, or contributing to `nodus-web`, this book covers the full client stack:
+import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
-- [Provided HTTP, SSE & WS APIs](./provided-apis/)
-- [Nodus Client SDK (`nodus-sdk`)](./nodus-sdk/)
-- [3rd-Party Client Cookbook](./sdk-client-guide/)
-- [`nodus-web` SSR & Core-First CSR](./web-architecture/)
-- [UI, A11y & Mobile Performance](./web-ui-perf/)
+Book 5 traces the entire client stack of Nodus from the HTTP, SSE, and WebSocket endpoints exposed by `nodus-backend` all the way to the pixels rendered by `nodus-web`. Whether you are integrating an external Fediverse client, writing a native Rust or WebAssembly app on top of `nodus-sdk`, or contributing to the Leptos SSR/CSR web shell, every layer follows a strict single-concern boundary.
+
+## The Five-Layer Stack
+
+```mermaid
+flowchart TD
+  DOM["Browser DOM &amp; Events"] --> View["nodus-web (Leptos SSR / CSR)"]
+  View -->|"dispatch(Command)"| State["nodus-sdk (AppState &amp; Sync)"]
+  State -->|"subscribe Handles"| View
+  State --> Proto["nodus-protocol (HTTP / SSE / WS)"]
+  Proto --> API["nodus-backend (nodus-api :3000)"]
+  API --> Store["PostgreSQL + pgvector"]
+```
+
+Read the diagram from bottom to top on a page load, and from top to bottom on a user interaction:
+
+1. **`nodus-backend` (`nodus-api`)** owns authorization, SQL filtering, sorting, federation backfill, rate limits, and persistence. It serves one Postgres store through canonical Nodus endpoints, Mastodon v1/v2 compatibility endpoints, and selected Misskey endpoints.
+2. **`nodus-protocol`** is the canonical client wire layer. It encodes capability negotiation (`GET /api/v1/meta`), REST pagination, batching, state sync, typed streaming events, and shared transport primitives (`Transport`, `Token`, retry/error mapping). Thin `mastodon` and `misskey` adapters sit beside it rather than replacing it.
+3. **`nodus-sdk` (`nodus-client-sdk`)** owns client state and lifecycle rules — never the DOM, and never a concrete HTTP stack. Inspired by `matrix-rust-sdk`, it runs a single generic state machine (`Sdk<I, D, P, C>`) with gap-aware `LinkedChunk` timelines, LRU-bounded entity caches, schema-versioned persistence, an offline `SendQueue`, `SyncService`, and in-flight request deduplication.
+4. **`nodus-web` (`nodus-web-server` + `nodus-web-client`)** owns routing, SSR painting, `#nodus-page` JSON hydration islands, HTML sanitization, BlurHash rendering, natural media framing, accessibility, and Leptos signal bridging. It contains **zero** ranking math and **zero** direct `fetch` calls inside UI components.
+5. **The browser DOM** displays immutable server markup on first byte, hydrates cleanly without replacing painted content, and dispatches keyboard, pointer, and `online`/`offline` events back into the bridge.
+
+## Why Each Layer Owns Strictly One Concern
+
+Splitting the client stack into separate crates is not ceremony — it prevents silent drift across deployment targets:
+
+| Layer | Owns | Explicitly Does Not Own |
+| --- | --- | --- |
+| `nodus-backend` | Capabilities, SQL filters/sorts, `offset:` cursors, OAuth/OIDC, federation, translations | UI layout, client reveal toggles, scroll restoration |
+| `nodus-protocol` | Canonical Nodus HTTP/SSE/WS wire DTOs, `Feature` bitset (75 names), `Transport` traits | Observable UI state, browser storage, DOM APIs |
+| `nodus-sdk` | `AppState`, `Command`, `LinkedChunk`, LRU limits, `SendQueue`, `SyncService`, dedup | `web_sys`, `reqwest`, Leptos signals, CSS classes |
+| `nodus-web` | Leptos routes, `#nodus-page` islands, `WebPersistence`, `Memo::new` bridges, `nodus-ui` | Direct `nodus-mastodon` calls, scoring math, uncached fetches |
+
+<Aside type="note" title="Two Planes, One App">
+  The SDK separates the **data plane** (`InstanceApi`, targeting the user's own instance) from the **discovery plane** (`Discovery`, targeting the recommendation service). If `nodus-feeds` is unreachable or returns `426 client_too_old`, `SdkError::is_discovery_only()` ensures timelines, threads, search, and composing keep working untouched — only the Feed tab degrades.
+</Aside>
+
+### Edition and Target Discipline
+
+- **`sdk/`** and **`web/`** are **Rust edition 2024** and compile for both native targets and `wasm32-unknown-unknown`.
+- **`nodus-backend/`** is **Rust edition 2021** (no `let` chains; nested `if let` only).
+- `nodus-state`, `nodus-persist`, and `nodus-runtime` carry **no** `reqwest`, `gloo-net`, or `web-sys` dependencies. Only transport crates (`nodus-protocol`, `nodus-discovery`) switch on `feature = "native"` vs `feature = "wasm"`.
+
+## What Changes When You Build Against Nodus
+
+Depending on your role, you only need to touch the layer that matches your problem:
+
+<CardGrid>
+  <Card title="Calling HTTP / SSE Directly" icon="rocket">
+    Read `GET /api/v1/meta` for the 75-name capability contract, paginate profiles and graphs by `10` with SQL-backed filters, and consume `/api/v1/streaming` over SSE.
+  </Card>
+  <Card title="Integrating Mastodon / Misskey Apps" icon="puzzle">
+    Existing Mastodon clients (Elk, Phanpy, Tusky, Ice Cubes) work out of the box. Nodus extends responses additively while `nodus-docs` aggregates live OpenAPI 3.1 specs over gRPC.
+  </Card>
+  <Card title="Writing a Native or WASM Client" icon="laptop">
+    Depend on `nodus-client-sdk` with default features (`["mastodon", "misskey"]`) or `--no-default-features` for a lean Nodus-only client over `nodus-protocol`.
+  </Card>
+  <Card title="Working on nodus-web" icon="document">
+    Hydrate `#nodus-page` JSON islands before mount, prefetch core entities with a 2.5 s timeout, memoize `revision()` reads, and keep `nodus-ui` guard tests green.
+  </Card>
+</CardGrid>
+
+## End-to-End Request Lifecycle Across Layers
+
+Following a single user action — clicking a post link or submitting a reply — shows how every invariant holds without tight coupling:
+
+| Step | Layer | Action | Guarantee |
+| --- | --- | --- | --- |
+| 1 | Browser DOM | Click on `/@alice@example.org/123` | Intercepted by SPA router without full reload |
+| 2 | `nodus-web` | `router/prefetch.rs` checks core cache | Commits in `0 ms` if warm; bounded `2.5 s` core fetch if cold |
+| 3 | `nodus-sdk` | `in_flight_pages` / `in_flight_timelines` dedup | Duplicate concurrent requests collapse to one wire call |
+| 4 | `nodus-protocol` | `NodusBrowserInstance` sends HTTP request | Attaches `X-Contract-Version`, maps `404`/`501` via capability bitset |
+| 5 | `nodus-backend` | `nodus-api` runs SQL query + visibility check | Returns compact page (`limit=10`), `meta` dimensions, `blurhash` |
+| 6 | `nodus-sdk` | `Sdk::dispatch(Command)` updates `AppState` | `Handle::batch` notifies bridge once per transition |
+| 7 | `nodus-web` | `Memo::new` slices `revision()` bump | Only the affected card/view patches the DOM |
+
+### The Same Path on Cold SSR Entry
+
+When the reader lands directly on a URL from a search engine or shared link:
+
+1. `nodus-web-server` fetches the core entity using the server-side `HttpOnly` session (if signed in) or the public API (if signed out).
+2. It emits complete, accessible HTML alongside `<script type="application/json" id="nodus-page">`.
+3. `nodus-web-client` parses `#nodus-page` before mount, calls `seed::adopt_pending()`, and hydrates in place without flashing a spinner or re-fetching painted data.
+
+## Book 5 Reading Map
+
+This book is organized into three sequential parts (9 chapters total):
+
+### Part 1 — Provided APIs & Compatibility
+1. **1.1 From Wire API to Rendered Pixel** *(this page)* — Layered architecture and boundary invariants.
+2. [1.2 Canonical Nodus HTTP, SSE & WS APIs](./provided-apis/) — Capability discovery, SQL-backed filtering/sorting, reactions, groups, libraries, live remote timelines, translation, and streaming events.
+3. [1.3 Mastodon & Misskey Compatibility and OpenAPI](./compat-and-openapi/) — How existing Fediverse clients interoperate with Nodus, non-breaking extensions, and `nodus-docs` push-based OpenAPI aggregation.
+
+### Part 2 — The Nodus Client SDK
+4. [2.1 SDK Architecture: Nodus-First & matrix-rust-sdk Inspired](./nodus-sdk/) — Crate graph, inverted adapter model, zero `nodus-mastodon` coupling in `web/`, and adopted `matrix-rust-sdk` patterns.
+5. [2.2 Ports, State Machine, Caching & Sync](./sdk-ports-and-state/) — `Sdk<I, D, P, C>`, `InstanceApi` (33 methods), `Discovery`, `Persistence`, `Clock`, `Streaming`, `Command` transitions, `LinkedChunk`, `SendQueue`, `SyncService`, and `WeakSdk`.
+6. [2.3 Building a 3rd-Party Client Cookbook](./sdk-client-guide/) — Step-by-step Rust cookbook for native CLI/desktop and `wasm32` apps.
+
+### Part 3 — `nodus-web` Frontend Engineering
+7. [3.1 Core-First SSR, JSON Islands & Instant Prefetch](./web-architecture/) — Full SSR-to-hydration lifecycle, `#nodus-page` island kinds, `adopt_pending()`, 0 ms warm prefetching, `NAV_SEQ` cancellation, and zero passive loading banners.
+8. [3.2 Mobile Performance & Scroll Stability](./web-ui-perf/) — `Memo::new` over `revision()`, `HYDRATED` double-mount guard, cached 12×12 BlurHash placeholders, one-shot `StatusBody` HTML, opaque sticky bars, and `[contain:layout_style]`.
+9. [3.3 Media Framing, Sensitive Content & Keyboard Accessibility](./web-a11y-and-media/) — Natural aspect-ratio framing, persistent `wasm32` sensitivity reveals, Tab focus rings, two-step uncensor handoff, Escape/outside-pointer picker dismissal, and `nodus-ui` guard tests.
+
+## Quick Verification Commands
+
+Before pushing changes across any layer in this book, run the workspace checks enforced in CI:
+
+```bash
+# 1. SDK (workspace + lean no-default-features + wasm32)
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-client-sdk --no-default-features --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-protocol --features wasm --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace --all-features
+
+# 2. Frontend (host + wasm32 + UI guard tests)
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy --workspace --exclude nodus-web-client -- -D warnings
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-web-client --target wasm32-unknown-unknown -- -D warnings
+cargo test -p nodus-ui
+```
+
+<Aside type="caution" title="Dependency Push Order">
+  Always push `sdk/` and `server-sdk/` **before** `recommender/`, `nodus-backend/`, and `web/`. Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and `nodus-backend@main`.
+</Aside>
+
+<Aside type="tip" title="Cross-Book References">
+  For backend storage migrations and the remote backfill state machine behind these APIs, see [Backend Storage & Migrations](../backend/storage/) and [Backfill, Media & Auth](../backend/federation-media/). For server-to-server synchronization, see [Nodus Sync Protocol v1](../protocols/nodus-sync/).
+</Aside>
+
+---
+
+**Next:** [1.2 Canonical Nodus HTTP, SSE & WS APIs →](./provided-apis/)

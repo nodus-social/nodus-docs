@@ -1,0 +1,157 @@
+---
+title: "2.3 Level 2: Streaming, Leases, Coalescing & Gap Recovery"
+description: "Scoped leases, instant serialize-once Arc<str> fan-out, global 3-second interactions coalescing, 7-day sync_event retention with monotonic log_floor_seq compaction, and the 4-layer prev_to_seq gap recovery ladder."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+**Level 2 (`stream`)** adds stateful subscriptions, a 7-day retained monotonic event log, and live multiplexed delivery on top of Level 1 (`dedup`). It powers sub-second edits, instant delete propagation, viral counter coalescing, and deterministic recovery from dropped batches.
+
+```mermaid
+sequenceDiagram
+  participant L as SyncListener
+  participant P as SyncProvider
+  L->>P: POST /federation/sync/v1/leases (scopes, filter, suppress_ap_push=true)
+  P-->>L: 201 sync_lease (lease_id, cursor_seq, expires_at)
+  L->>P: GET /federation/sync/v1/stream?lease_id=... (SSE or WS)
+  P-->>L: event: ready (head_seq, log_floor_seq)
+  P-->>L: event: batch (prev_to_seq=10, from_seq=11, to_seq=11)
+  P-->>L: event: batch (prev_to_seq=14, from_seq=15, to_seq=15)
+  Note over L: Gap detected! Buffer seq 15 in bounded ring
+  L->>P: POST /federation/sync/v1/delta (after_seq=11, up_to_seq=14, coalesce=true)
+  P-->>L: 200 delta_response (events 12..14)
+  Note over L: Apply 12..14, drain buffered 15, advance cursor=15
+  L->>P: PATCH /federation/sync/v1/leases/{lease_id} (renew TTL at 50%)
+  P-->>L: 200 updated sync_lease
+```
+
+## Scoped Lease Lifecycle
+
+Leases are persisted in `sync_lease` and strictly bound to the verified `peer_domain` that created them. One peer maintains at most a small number of leases (default policy: `max_active_leases_per_peer: 8`, `max_active_streams_per_peer: 2`).
+
+| Operation | Endpoint | Purpose |
+| --- | --- | --- |
+| **Create** | `POST /federation/sync/v1/leases` | Negotiate `requested_scopes`, `filter` (`watch` or `instance_public`), `requested_ttl_secs` (default 24h, max 7d), and `suppress_ap_push`. Returns `201` with `granted_scopes` and `denied_scopes`. |
+| **Inspect** | `GET /federation/sync/v1/leases/{lease_id}` | Read current lease state, `cursor_seq`, `log_floor_seq`, and `log_head_seq`. |
+| **Modify / Renew** | `PATCH /federation/sync/v1/leases/{lease_id}` | Extend TTL (listeners auto-renew at 50% TTL), adjust watched actors/entities, or update scopes in place without tearing down the lease. |
+| **Revoke** | `DELETE /federation/sync/v1/leases/{lease_id}` | Terminate the lease (`204 No Content`), close active streams, and immediately restore standard outbound ActivityPub delivery. |
+
+### Partial Grants Are Valid
+
+A provider may grant `profiles`, `statuses`, `deletes`, `interactions`, `threads`, and `emojis` automatically while denying `public_timeline` or `graphs` (`denied_scopes`). Subscribers must inspect `granted_scopes` and keep falling back to ActivityPub for any ungranted scope.
+
+```json
+// PATCH /federation/sync/v1/leases/nsp_01jlease
+{
+  "requested_ttl_secs": 86400,
+  "filter": {
+    "mode": "watch",
+    "actors": ["https://a.example/users/alice", "https://a.example/users/carol"],
+    "entities": [],
+    "origin_only": true,
+    "include_replies": true,
+    "include_reblogs": true,
+    "exclude_tags": []
+  }
+}
+```
+
+### Scopes & Dependency Order
+
+The canonical `sync_scope` enum defines 10 public scopes (ordered for clean bootstrap):
+`emojis` → `profiles` → `groups` → `libraries` → `statuses` → `deletes` → `threads` → `interactions` → `graphs` → `public_timeline`.
+
+## Topic-Indexed Serialize-Once Fan-Out (`Arc<str>`)
+
+Naively serializing every `DeltaEvent` once per connected subscriber wastes CPU linearly with peer count. By default (**`default_batch_window_ms: 0`**), `nodus-sync-provider`'s `SyncHub` (`services/sync-provider/src/hub.rs`) streams non-interaction events immediately with **O(1) serialization cost**:
+
+1. Postgres triggers `LISTEN nodus_sync_events` (with poll fallback) when a new `sync_event` commits.
+2. `SyncHub` serializes the committed `DeltaEvent` JSON **once** into a shared `Arc<str>`.
+3. Three in-memory topic indices (`by_actor`, `by_entity`, `instance_public`) locate every subscribed stream whose granted scopes and filter match.
+4. Each matching stream wraps the shared `Arc<str>` inside its own tiny `delta_batch` envelope carrying `lease_id`, `prev_to_seq`, `from_seq`, and `to_seq`, dispatched via non-blocking **`try_send`** (`SUBSCRIBER_CHANNEL_CAPACITY = 256`).
+5. **Slow-peer isolation:** if one subscriber's bounded queue overflows, the provider marks a `dropped_range` and emits `event: gap` to *that* peer only—healthy peers never stall.
+
+Subscribers handle their own local database write batching independently (`nodus-sync-listener` flushes up to `MAX_WRITE_BATCH = 50` events per batch).
+
+## Global 3-Second `interactions` Coalescer
+
+Reactions, favourites, boosts, and reply counts behave completely differently from posts: a viral status can generate dozens of counter updates per second—and **every subscriber interested in that status is identical**.
+
+Instead of emitting every raw click, `SyncHub` collects dirty `entity_uri` keys inside a global **`interactions_coalesce_ms` window (default `3000ms`)**:
+
+- At most once per 3 seconds per dirty status, the provider emits a single consolidated `counters` event (`SyncOp::Counters`), serializes it **once** into `Arc<str>`, and multiplexes it identically to every matching peer.
+- Work scales with **O(dirty statuses)** instead of **O(clicks × peers)**.
+- On `POST /federation/sync/v1/delta` catch-up pulls, `coalesce: true` (the default) collapses historical ranges further so reconnecting peers see only each entity's latest version or winning tombstone.
+
+## 7-Day `sync_event` Retention & Monotonic `log_floor_seq`
+
+The provider retains `sync_event` rows for **`event_retention_secs = 604800` (7 days)**, governed by `NODUS_SYNC_EVENT_RETENTION_SECS`.
+
+Every hour, `nodus-backend/crates/prune` calls `store::sync::compact_expired`, which deletes expired event rows and **atomically advances `sync_meta.log_floor_seq` using `GREATEST(log_floor_seq, cutoff_seq)` (`INV-SYNC-03`)**.
+
+That monotonic floor guarantees two things:
+- `log_floor_seq` can never regress after a retry, concurrent prune run, or clock blip.
+- Any `POST /delta` or `GET /stream` request asking for `after_seq > 0 && after_seq < log_floor_seq` deterministically returns **`410 Gone`** with `code: "cursor_expired"` and `recovery: "reconcile"`:
+
+```json
+{
+  "error": "requested cursor is older than the retained event log",
+  "code": "cursor_expired",
+  "log_floor_seq": 4000,
+  "log_head_seq": 10550,
+  "recovery": "reconcile"
+}
+```
+
+## Stream Frames (SSE & WebSocket Upgrade)
+
+`GET /federation/sync/v1/stream?lease_id=...&after_seq=...` replays any retained events after `Last-Event-ID` (which takes precedence over query `after_seq`) before switching atomically to live tailing.
+
+| Frame | Purpose | Key Fields |
+| --- | --- | --- |
+| `ready` | Stream anchored and live | `lease_id`, `resumed_from_seq`, `log_floor_seq`, `head_seq`, `batch_window_ms`, `expires_at` |
+| `batch` | Continuity-chained `delta_batch` (`id: <to_seq>`) | `lease_id`, `prev_to_seq`, `from_seq`, `to_seq`, `coalesced`, `events` |
+| `heartbeat` | Keep-alive every `15s` for drift detection | `head_seq`, `ts` (plus `log_floor_seq`, `expires_at` in draft envelope) |
+| `gap` | Provider buffer overflow notice | `action` (`pull_delta` \| `reconcile`), `missed_from_seq`, `missed_to_seq` |
+| `lease_updated` | Live notification after `PATCH /leases/{id}` | updated scopes, filter expansion flag, `reset_cursor_seq` |
+| `lease_revoked` | Lease expired, revoked, or peer suspended | `lease_id`, `reason` |
+
+When connected over WebSocket upgrade (`NODUS_SYNC_TRANSPORT=ws`), the subscriber receives the same JSON frames and can also send `ack`, `pull_range`, and `update_window` control messages on the same socket.
+
+## The 4-Layer `prev_to_seq` Gap Recovery Ladder
+
+Every `delta_batch` carries `prev_to_seq`—the `to_seq` of the previous batch emitted **to this specific peer**. Subscribers detect gaps in O(1) and escalate cleanly through four layers:
+
+```mermaid
+stateDiagram-v2
+  [*] --> Tailing
+  Tailing --> Tailing: prev_to_seq == last_applied_seq
+  Tailing --> GapBuffering: prev_to_seq > last_applied_seq or event gap
+  GapBuffering --> DeltaCatchUp: POST /delta (after_seq..prev_to_seq)
+  DeltaCatchUp --> Tailing: 200 OK + drain buffered batches
+  DeltaCatchUp --> DedupReconcile: 410 cursor_expired
+  DedupReconcile --> DeltaCatchUp: resume after reconcile_seq
+  Tailing --> SnapshotBootstrap: cold start (no local state)
+  SnapshotBootstrap --> DeltaCatchUp: after snapshot_seq
+```
+
+<Steps>
+1. **Layer 1 — Inline `prev_to_seq` detection:**
+   - `batch.to_seq <= last_applied_seq` → duplicate; ignore safely.
+   - `batch.prev_to_seq == last_applied_seq` → contiguous; apply in order and advance cursor.
+   - `batch.prev_to_seq > last_applied_seq` → **gap detected**; buffer live batches in a bounded ring and call `POST /delta { after_seq: last_applied_seq, up_to_seq: batch.prev_to_seq, coalesce: true }`. Drain the ring afterward, skipping already-applied sequences.
+2. **Layer 2 — Publisher-signaled overflow (`event: gap`):**
+   Slow peers receive `stream_gap` with `action: "pull_delta"` (triggers Layer 1 without dropping the lease) or `action: "reconcile"` (jumps directly to Layer 4).
+3. **Layer 3 — Heartbeat drift & `Last-Event-ID` reconnect:**
+   Reconnects pass `Last-Event-ID: <last_applied_seq>` using bounded exponential backoff (`2, 4, 8, 16, 32, 60s` cap). While connected, if `heartbeat.head_seq > last_applied_seq` persists past **`HEARTBEAT_DRIFT_GRACE = 30s`**, the listener issues `POST /delta { after_seq: last_applied_seq }`.
+4. **Layer 4 — `410 cursor_expired` → Level 1 `dedup` → `/snapshot`:**
+   If the cursor is older than the 7-day `sync_event` log (`< log_floor_seq`), the listener runs [Level 1 SHA-256 reconciliation](../nodus-sync-dedup/) (`reconcile/buckets` → `reconcile/inventory` → `fetch`) to repair only drifted/missing entities and tombstones, then resumes `POST /delta`. Cold-start replicas with zero local state use `POST /snapshot` instead.
+</Steps>
+
+<Aside type="tip" title="Up next">
+  With single-scope streaming and gap recovery in place, [2.4 Full Instance Sync & ActivityPub Deduplication](../nodus-sync-full-sync-and-ap-dedup/) covers cooperating Nodus-to-Nodus `instance_public` mirrors, anti-loop safety, and eliminating redundant ActivityPub pushes.
+</Aside>
+
+---
+
+**Next:** [2.4 Full Instance Sync & ActivityPub Deduplication →](../nodus-sync-full-sync-and-ap-dedup/)

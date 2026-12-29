@@ -1,21 +1,168 @@
 ---
-title: Provided HTTP, SSE & WS APIs
-description: Canonical Nodus API endpoints, Mastodon v1/v2 compatibility, Misskey compatibility, and OpenAPI aggregation.
+title: "1.2 Canonical Nodus HTTP, SSE & WS APIs"
+description: Capability negotiation via /api/v1/meta, SQL-backed profile and graph filtering, reactions, groups, libraries, live remote timelines, translation, and SSE/WS streaming.
 ---
 
-`nodus-api` serves three coordinated client surfaces backed by one Postgres store:
+import { Aside, TabItem, Tabs } from "@astrojs/starlight/components";
 
-1. **Canonical Nodus API** — capability discovery, SQL-backed filtering/sorting, reactions, groups, libraries, live remote timelines, and translation.
-2. **Mastodon v1/v2 Compatibility** — OAuth, accounts, statuses, timelines, notifications, conversations, lists, bookmarks, favourites, polls, filters, and `/api/v1/streaming`.
-3. **Misskey Compatibility** — selected endpoints and rich profile fields (avatar decorations, roles/badges, `isCat`, custom emoji reactions).
+`nodus-api` exposes Nodus's canonical client surface alongside Mastodon v1/v2 and Misskey compatibility routes — all served from the same PostgreSQL store. Clients discover supported features dynamically before drawing optional controls, push filtering and sorting into SQL, and subscribe to live events without polling.
 
-## Key Endpoints
+## Capability Discovery: `GET /api/v1/meta`
 
-| Endpoint | Notes |
-| --- | --- |
-| `GET /api/v1/meta` | Server capability advertisement read by `nodus-sdk` before enabling optional UI doors. |
-| `GET /api/v1/accounts/:id/statuses` | SQL-backed `only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` (`newest`/`oldest`/`liked`/`boosted`), and `offset:` cursors. |
-| `GET /api/v1/accounts/:id/{followers,following}` | SQL-backed `q`, `filter` (`all`/`mutuals`/`follows_you`/`you_follow`/`local`/`remote`), `sort`, `offset:` cursors, plus `x-nodus-backfill: pending`. |
-| `PUT/DELETE /api/v1/statuses/:id/reaction` | Unicode and custom emoji reactions (preserving remote reaction emoji URLs). |
-| `GET /api/v1/streaming` | Live SSE/WS events (`update`, `notification`, `conversation`, `delete`, `filters_changed`). |
-| `GET /.well-known/nodus-sync` | NSP v1 discovery manifest served by `nodus-sync-provider`. |
+Rather than sniffing server version strings or hardcoding hostnames, clients read `GET /api/v1/meta` (also mirrored at `GET /api/v1/nodus/capabilities`). Every response shares three contract fields defined in `nodus-shared`:
+
+- **`contract`**: the current wire version (`CONTRACT_VERSION`, echoed by clients in `X-Contract-Version`).
+- **`min_contract`**: the oldest contract version this server still accepts. If a client is older, the server answers `426 client_too_old` (surfaced as `SdkError::ClientTooOld`).
+- **`features`**: the authoritative list of **75** capability names matching `meta::FEATURES` (`crates/api/src/meta.rs`) and `nodus_protocol::Feature::ALL` (`sdk/crates/nodus/src/feature.rs`) identically — enforced in CI by `the_published_vocabulary_is_the_sdk_vocabulary`.
+
+```json
+{
+  "contract": "0.4.0",
+  "min_contract": "0.4.0",
+  "features": [
+    "admin",
+    "moderation",
+    "polls",
+    "batch",
+    "favourites",
+    "bookmarks",
+    "groups",
+    "libraries",
+    "library_progress",
+    "media_library",
+    "pages",
+    "style_public",
+    "push",
+    "attendance",
+    "feed_accounts",
+    "events",
+    "sync_token"
+  ]
+}
+```
+
+<Aside type="caution" title="The Caddy /api/v1/meta Trap">
+  Both `nodus-api` (75 names) and `nodus-feed` (3 names: `feed_accounts`, `events`, `sync_token`) answer `/api/v1/meta`. Reverse proxies must **never** route `/api/v1/meta` to `nodus-feed`, or every same-origin client will conclude the instance supports only three features. See [Multi-Role & Ingress](../../hosting/multi-role/).
+</Aside>
+
+### How Unknown Capabilities Behave
+
+- `Feature` is a closed `#[repr(u8)]` enum (`Feature::COUNT = 75`) packed into a `Copy` bitset (`ActiveFeatures`).
+- Any newer name a server emits that an older client does not recognize is kept in `Capabilities::unknown` instead of failing deserialization.
+- A `404` or `501` on a verb whose feature bit is `false` maps to `Error::UnsupportedCapability { feature, verb }` (graceful degradation). A `404` on a **supported** feature stays `Error::Status` so real backend regressions surface loudly.
+
+## SQL-Backed Timelines, Profile Statuses & Graphs
+
+Every list and profile endpoint paginates by **`limit=10`** on Nodus clients (with standard Mastodon `max_id`/`since_id` support) and executes filters and sorts in SQL rather than asking clients to download thousands of rows.
+
+### Profile Statuses: `GET /api/v1/accounts/{id}/statuses`
+
+Supports server-side filtering, sorting, and `offset:` cursor pagination (`account_statuses_page`):
+
+| Parameter | Values | Behaviour |
+| --- | --- | --- |
+| `limit` | default `10` (clamped) | Returns compact pages for fast SSR and mobile scrolling |
+| `only_media` | `true` / `false` | Restricts to posts containing media attachments |
+| `exclude_replies` | `true` / `false` | Drops replies from the profile stream |
+| `exclude_reblogs` | `true` / `false` | Drops boosts/reblogs from the profile stream |
+| `only_replies` | `true` / `false` | Returns only reply posts (overrides `exclude_replies`) |
+| `sort` | `newest` \| `oldest` \| `liked` \| `boosted` | Ordered directly in PostgreSQL |
+| `max_id` | opaque or `offset:<n>` | Cursor continuation carried in the `Link` header |
+
+### Follower & Following Graphs: `GET /api/v1/accounts/{id}/{followers,following}`
+
+Backed by `follow_page_filtered` and remote graph backfill (`crates/api/src/backfill/graph.rs`, migration `0089_account_graph_backfill.sql`):
+
+| Parameter | Values | Behaviour |
+| --- | --- | --- |
+| `q` | free text | Filters matching display names, usernames, or handles in SQL |
+| `filter` | `all` \| `mutuals` \| `follows_you` \| `you_follow` \| `local` \| `remote` | Server-computed relationship or locality slice |
+| `sort` | server-supported sort key | Deterministic SQL ordering across pages |
+| `max_id` | opaque or `offset:<n>` | Stable page continuation |
+
+When a remote account's follower or following graph is still being walked politely in the background (100 items/page, 1.2 s spacing, max 1 active walk per host), the API:
+- fetches at most `10` items synchronously on a cold first page (`SYNC_MAX_ITEMS = 10`, `MISSKEY_SYNC_LIMIT = 10`);
+- sets the response header **`x-nodus-backfill: pending`** so clients can show accurate progress (e.g. `10 of 3338 loaded`) without stalling or showing passive loading spinners.
+
+## Canonical Nodus Rich Features
+
+<Tabs>
+  <TabItem label="Reactions">
+    Nodus unifies Unicode and custom emoji reactions behind three endpoints:
+
+    - `PUT /api/v1/statuses/{id}/reaction` — body `{"reaction": "❤️"}` or `{"reaction": ":blobcat@host:"}`. Requires scope `write`. Normalizes local `:name:` and remote `:name@.:` spellings to canonical `:name@server:` before calling `statuses::set_reaction` and federating `EmojiReact`.
+    - `DELETE /api/v1/statuses/{id}/reaction` — removes the viewer's reaction and federates an undo.
+    - `GET /api/v1/statuses/{id}/reactions` — returns `Vec<ReactionCount>` preserving remote custom emoji URLs so UIs render external reactions accurately.
+  </TabItem>
+  <TabItem label="Decorations, Roles & Presence">
+    Account DTOs (`crates/api/src/dto.rs`) preserve rich profile metadata without breaking Mastodon clients:
+
+    - **Avatar decorations**: overlay URLs, offsets, and framing metadata synced from ActivityPub and Misskey actors.
+    - **Roles & badges**: Mastodon-compatible public `role` (`{ "name": "Admin" }` or `"Moderator"`, omitted for regular users) plus `staff_role` on `verify_credentials`, letting clients gate staff rail doors without needing an `admin:read` scope.
+    - **Online status**: privacy-respecting presence fields when advertised by the account/instance.
+    - **`isCat` flag**: preserved on imported Misskey and federated accounts.
+  </TabItem>
+  <TabItem label="Groups & Libraries">
+    Advertised by the `groups`, `libraries`, and `library_progress` capability flags:
+
+    - **Groups (`/api/v1/groups`)**: instance-local groups with roles, channels, messages, and member management (`GET|POST /api/v1/groups`, `GET|PATCH|DELETE /api/v1/groups/{id}`, `GET|POST /api/v1/groups/{id}/members`, `PATCH /api/v1/groups/{id}/members/{account_id}`).
+    - **Libraries (`/api/v1/libraries`)**: ordered, publishable reading lists (`GET|POST /api/v1/libraries`, `GET|PATCH|DELETE /api/v1/libraries/{id}`, `GET|POST|PUT /api/v1/libraries/{id}/items`, `DELETE /api/v1/libraries/{id}/items/{position}`).
+    - **Reading progress (`/api/v1/libraries/{id}/progress`)**: per-reader checkpoint persisted via `GET|PUT`.
+  </TabItem>
+  <TabItem label="Pages & Attendance">
+    - **Page-shaped reads (`pages`)**: `GET /api/v1/pages/profile/{id}` and `GET /api/v1/pages/status/{id}` coalesce multi-part profile or thread reads into one round trip.
+    - **Public profile styles (`style_public`)**: `PUT /api/v1/style/public` and `GET /api/v1/accounts/{id}/style_public`.
+    - **Event attendance (`attendance`)**: `GET|PUT|DELETE /api/v1/statuses/{id}/attendance`.
+    - **Batching (`batch`)**: `POST /api/v1/batch` executes multiple reads in one HTTP round trip (`nodus_protocol::batch`).
+  </TabItem>
+</Tabs>
+
+## Live Remote Timelines (`remote_stream.rs`)
+
+Signed-in users can watch public `local`, `hybrid`, and `global` timelines from remote Misskey instances without opening one WebSocket per browser tab:
+
+- `nodus-api` maintains **at most one** outbound WebSocket (`wss://{host}/streaming`) per remote host across all viewers watching that host.
+- Limits protect instance resources: `DEFAULT_MAX_HOSTS = 32`, `DEFAULT_IDLE_GRACE_SECS = 20` (closes cleanly after the last viewer leaves), `SEED_MIN_INTERVAL = 15s`, `BROADCAST_CAPACITY = 256`, and reconnect backoff `[2, 4, 8, 16, 32, 60]` seconds.
+- Incoming public notes are ingested into PostgreSQL within a `3s` budget (`NOTE_INGEST_BUDGET`) and fanned out to connected clients as live updates.
+
+## Translation Proxy: `POST /public-api/translate`
+
+Served by `nodus-web-server` (forwarding to LibreTranslate, e.g. `http://10.0.1.20:5000/translate`) and cached in PostgreSQL (`0087_translations.sql`, pruned automatically by `nodus-prune`):
+
+- Tokenizes post HTML into text runs while keeping links, mentions, hashtags, and custom emoji untouched.
+- Sends batched `format: "text"` requests with translation alternatives so markup is never corrupted or stripped by the translation engine.
+- Returns reconstructed HTML preserving original inline links and emoji nodes verbatim.
+
+## Live Streaming: `GET /api/v1/streaming`
+
+`nodus-api` publishes real-time events straight from `nodus_server_store::live` at the write site (never by polling Postgres). Clients authenticate via `Authorization: Bearer <token>` or `?access_token=<token>` (deliberate for browser `EventSource`, which cannot attach custom headers). An anonymous request fails immediately with JSON `401` before the stream opens.
+
+### Streams and Scopes
+
+| Query `stream=` | Required Scope | Delivered Events |
+| --- | --- | --- |
+| `user` *(default)* | `read` | All events for the account (`update`, `notification`, `conversation`, `delete`, `filters_changed`) |
+| `user:notification` | `read:notifications` | `notification` events only |
+| `user:home` | `read:statuses` | `update` and `delete` events affecting the home timeline |
+
+Keepalive comment frames emit every `NODUS_STREAM_KEEPALIVE_SECS` (default `15` s) so reverse proxies do not drop idle connections.
+
+### Event Flow Summary
+
+```mermaid
+flowchart LR
+  Write["DB Write (notify / create / delete)"] --> Bus["nodus_server_store::live"]
+  Bus --> SSE["GET /api/v1/streaming (SSE)"]
+  SSE -->|"event: update"| Client["nodus-sdk / 3rd-Party Client"]
+  SSE -->|"event: notification"| Client
+  SSE -->|"event: delete"| Client
+  RemoteWS["Remote Misskey wss://host/streaming"] --> Bus
+```
+
+<Aside type="note" title="Legacy Event Endpoint">
+  `GET /api/v1/nodus/events` returns **`410 Gone`** with a pointer to `/api/v1/streaming`. New and existing clients should always subscribe to `/api/v1/streaming`.
+</Aside>
+
+---
+
+**Next:** [1.3 Mastodon & Misskey Compatibility and OpenAPI →](../compat-and-openapi/)

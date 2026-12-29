@@ -1,0 +1,145 @@
+---
+title: 2.3 Umbrella Binary & Systemd
+description: Run Nodus using the single nodus umbrella binary, inspect dry-run plans, apply migrations, and configure systemd units for nodus-ssr and backend roles.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Operators running Linux VMs or LXC containers without Docker can deploy Nodus directly under `systemd` using either the **umbrella binary** (`/usr/local/bin/nodus <role>`) or the individual per-role binaries (`/usr/local/bin/nodus-api`, `nodus-media`, etc.). Both invoke the exact same Rust `run()` entrypoints — there is no duplicated code path.
+
+## The `nodus` Umbrella CLI
+
+Running `nodus` with no arguments, `--help`, or `-h` prints the available roles and exits `0`. An unknown role exits `2` and lists valid names:
+
+```text
+nodus <role> [--dry-run]
+```
+
+| Role | Entrypoint | Default Listen Address |
+| --- | --- | --- |
+| `api` | `nodus_server_api::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
+| `media-worker` | `nodus_server_media::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
+| `feed` | `nodus_server_feed::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
+| `scan` | `nodus_server_scan::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
+| `prune` | `nodus_server_prune::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
+| `calc` | `nodus_server_calc::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
+| `docs` | `nodus_docs::run` | `NODUS_BIND` (`0.0.0.0:3006`) + `NODUS_DOCS_GRPC_BIND` (`0.0.0.0:3007`) |
+| `propagator` | `nodus_propagator::run` | `NODUS_BIND` (`0.0.0.0:3008`) + `NODUS_PROPAGATOR_GRPC_BIND` (`0.0.0.0:3009`) |
+| `sync-provider` | `nodus_sync_provider::run` | `NODUS_SYNC_PROVIDER_BIND` / `NODUS_BIND` (`0.0.0.0:3010`) |
+| `sync-listener` | `nodus_sync_listener::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
+| `aio` | `api` + `media-worker` + `docs` + `propagator` | `NODUS_BIND`, `NODUS_MEDIA_BIND` (`0.0.0.0:3003`), `NODUS_DOCS_BIND` (`0.0.0.0:3006`), `NODUS_PROPAGATOR_BIND` (`0.0.0.0:3008`) |
+
+Note that `aio` deliberately excludes background workers (`scan`, `prune`, `calc`, `sync-listener`) so long-running loops stay in separate failure domains. Disable embedded `docs` or `propagator` in `aio` with `NODUS_AIO_DISABLE_DOCS=1` or `NODUS_AIO_DISABLE_PROPAGATOR=1`.
+
+### Built-in Flags
+
+- **`--dry-run` (or `NODUS_ROLE_DRY_RUN=1`):** Prints `nodus <role> dry run: would start <run path> on <address>` and exits `0` without binding ports or connecting to Postgres. Useful for verifying systemd `EnvironmentFile=` values before cutover.
+- **`--migrate-only`:** Connects to `NODUS_DATABASE_URL`, applies pending forward-only SQL migrations (`0001`–`0097`), logs completion, and exits `0` without starting HTTP or worker loops.
+- **`NODUS_AIO_ANNOUNCE_SECS=<n>`:** Test-only helper that prints bound addresses for `aio` and triggers graceful shutdown after `<n>` seconds (not intended for production units).
+
+<Aside type="note" title="About --ipc=grpc and --ipc=local">
+  The architecture design (`nodus-backend/docs/11-service-boundaries.md`) defines `--ipc=grpc` and `--ipc=local` for strict Unix-socket gRPC contract verification between services. Those flags are **not yet wired** in the `services/nodus` CLI dispatcher; today, inter-service communication is configured explicitly via `NODUS_DOCS_GRPC_URL`, `NODUS_PROPAGATOR_GRPC_URL`, and `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND`.
+</Aside>
+
+## Systemd Unit: `nodus-ssr.service` (Edge / Web Host)
+
+In production, the SSR edge host executes **`/usr/local/bin/nodus-server`** (`root:root`, mode `0755`) and serves static WASM/CSS assets from **`/srv/nodus/`** (readable by Caddy and `nodus-server`).
+
+```ini
+# /etc/systemd/system/nodus-ssr.service
+[Unit]
+Description=Nodus Web SSR Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nodus
+Group=nodus
+EnvironmentFile=/etc/nodus/ssr.env
+ExecStart=/usr/local/bin/nodus-server
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/srv/nodus
+ReadWritePaths=/var/lib/nodus
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Example `/etc/nodus/ssr.env`:
+
+```text
+NODUS_LISTEN=127.0.0.1:8080
+NODUS_ASSET_DIR=/srv/nodus
+NODUS_INSTANCE_HOST=nodus.example
+NODUS_BASE_URL=https://nodus.example
+NODUS_HYDRATE_URL=http://backend.internal:3000
+NODUS_TRY_HYDRATE=1
+NODUS_TRANSLATE_URL=http://translate.internal:5000/translate
+```
+
+<Aside type="caution" title="Match the binary path expected by your rollout script">
+  Inside the `ghcr.io/nodus-social/nodus-web` Docker image the binary is named `/usr/local/bin/nodus-web-server`. When installing it for `nodus-ssr.service`, swap it atomically into `/usr/local/bin/nodus-server` (`0755 root:root`). See [4.1 Upgrades, Migrations & Atomic SSR Swaps](../operations/).
+</Aside>
+
+## Systemd Template: Backend Roles
+
+Use a parameterized template or per-role unit files sharing `/etc/nodus-backend.env` while giving each listener its own bind port and `ReadWritePaths=`:
+
+```ini
+# /etc/systemd/system/nodus-api.service
+[Unit]
+Description=Nodus Backend API
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nodus
+Group=nodus
+EnvironmentFile=/etc/nodus-backend.env
+Environment=NODUS_BIND=0.0.0.0:3001
+ExecStart=/usr/local/bin/nodus api
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/nodus
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Create sibling units changing only `Description=`, `Environment=NODUS_BIND=...` (or `NODUS_TELEMETRY_SOCKET=...` for background workers), and `ExecStart=`:
+
+| Unit | `ExecStart` | Typical Listener Env |
+| --- | --- | --- |
+| `nodus-api.service` | `/usr/local/bin/nodus api` | `NODUS_BIND=0.0.0.0:3001` |
+| `nodus-media.service` | `/usr/local/bin/nodus media-worker` | `NODUS_BIND=0.0.0.0:3003` |
+| `nodus-feed.service` | `/usr/local/bin/nodus feed` | `NODUS_BIND=0.0.0.0:3002` |
+| `nodus-scan.service` | `/usr/local/bin/nodus scan` | `NODUS_TELEMETRY_SOCKET=/run/nodus/scan.sock` |
+| `nodus-prune.service` | `/usr/local/bin/nodus prune` | `NODUS_TELEMETRY_SOCKET=/run/nodus/prune.sock` |
+| `nodus-calc.service` | `/usr/local/bin/nodus calc` | `NODUS_TELEMETRY_SOCKET=/run/nodus/calc.sock` |
+| `nodus-docs.service` | `/usr/local/bin/nodus docs` | `NODUS_BIND=0.0.0.0:3006` + `NODUS_DOCS_GRPC_BIND=10.0.1.5:3007` |
+| `nodus-propagator.service` | `/usr/local/bin/nodus propagator` | `NODUS_BIND=0.0.0.0:3008` + `NODUS_PROPAGATOR_GRPC_BIND=10.0.1.5:3009` |
+| `nodus-sync-provider.service` | `/usr/local/bin/nodus sync-provider` | `NODUS_SYNC_PROVIDER_BIND=0.0.0.0:3010` |
+| `nodus-sync-listener.service` | `/usr/local/bin/nodus sync-listener` | `NODUS_TELEMETRY_SOCKET=/run/nodus/sync-listener.sock` |
+
+Dry-run every unit after editing `/etc/nodus-backend.env`, then enable and start:
+
+```sh
+sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local/bin/nodus api --dry-run'
+sudo systemctl daemon-reload
+sudo systemctl enable --now nodus-api nodus-media nodus-feed nodus-prune nodus-scan nodus-calc nodus-sync-provider nodus-sync-listener
+```
+
+**Why avoid `nodus aio` in production?** Running `aio` collapses `api`, `media-worker`, `docs`, and `propagator` into one failure domain and loses per-unit `ReadWritePaths` and restart isolation — while still requiring `feed`, `scan`, `prune`, `calc`, `sync-provider`, and `sync-listener` separately. Keep `aio` for development and smoke tests.
+
+**Next:** [3.1 Reverse Proxy, HTTP/3 & Streaming →](../ingress-and-http3/)

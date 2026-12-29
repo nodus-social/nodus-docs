@@ -1,19 +1,171 @@
 ---
-title: ActivityPub Baseline
-description: Discovery, HTTP Signatures, authorized fetch, addressing, delivery queue, polls, quotes, and account moves.
+title: "1.2 Discovery, Actors & HTTP Signatures"
+description: "WebFinger, NodeInfo 2.0, Person vs Service actors, draft-cavage RSA-2048 HTTP Signatures, key rotation, Authorized Fetch, and transactional inbox intake."
 ---
 
-## Discovery & NodeInfo 2.0
+import { Aside, Steps } from '@astrojs/starlight/components';
 
-- **WebFinger** (`GET /.well-known/webfinger?resource=acct:user@host`): maps handles (including `instance.actor@host`) to canonical ActivityPub actor URIs.
-- **NodeInfo 2.0** (`GET /.well-known/nodeinfo` → `/nodeinfo/2.0`): advertises `protocols: ["activitypub"]`, instance usage totals, and `metadata.nodus.sync` pointing peers to `/.well-known/nodus-sync`.
+Before two servers can exchange a single post, they have to discover who lives where, agree on the cryptographic key that speaks for each actor, and reject forged or replayed requests cheaply. ActivityPub solves this baseline cleanly—and every higher layer in Nodus inherits the exact same identity and signing model.
 
-## HTTP Signatures & Authorized Fetch
+```mermaid
+sequenceDiagram
+  participant R as Remote Server
+  participant W as WebFinger / NodeInfo
+  participant N as Nodus API
+  R->>W: GET /.well-known/webfinger?resource=acct:alice@nodus.example
+  W-->>R: JRD link (rel=self, application/activity+json)
+  R->>N: GET /users/alice (Accept: application/activity+json)
+  N-->>R: Person actor JSON-LD + publicKeyPem
+  R->>N: POST /inbox (Digest + Signature + Date)
+  Note over N: INV-AP-01: verify SHA-256 Digest and Date skew first
+  N->>R: GET keyId actor (only on cache miss or mismatch)
+  N-->>R: 202 Accepted (queued/applied in transaction)
+```
 
-All inbound inbox `POST` deliveries require draft-cavage `rsa-sha256` HTTP Signatures covering `(request-target)`, `host`, `date`, and constant-time verified `SHA-256` `digest` (`INV-AP-01`). When verification fails against a cached peer key, Nodus re-fetches the peer's actor document once to adopt rotated keys before rejecting.
+## Discovery: WebFinger & NodeInfo 2.0
 
-When `NODUS_AUTHORIZED_FETCH=true`, reads of `/actor`, `/users/*`, `/objects/*`, and `/statuses/*` require a local bearer session or signed remote fetch. Discovery (`/.well-known/*`, `/nodeinfo/*`), `/api/*`, `/media/*`, and `/federation/sync/` bypass that middleware because NSP endpoints enforce their own signatures.
+Nodus implements both standard Fediverse discovery documents without authentication, even when Authorized Fetch is enabled.
 
-## Addressing, Delivery Queue & Account Moves
+### WebFinger
 
-Notes and `Question` polls map `to`/`cc` cleanly onto `public`, `unlisted`, `private`, and `direct`. Outbound deliveries persist in `federation_delivery` before network I/O, retry with exponential backoff (`30s` doubling to `1h`, max `8` attempts), and honor `remote_block`, `instance_block`, active `domain_pause`, and suspended actors. Control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and non-public posts always stay on ActivityPub (`INV-AP-02`).
+`GET /.well-known/webfinger?resource=acct:user@host` maps a human-readable handle to its canonical ActivityPub actor URI.
+
+- Local accounts return `rel: "self"` with `type: "application/activity+json"` pointing to `https://<host>/users/<username>`.
+- The instance actor resolves through the same endpoint via `acct:instance.actor@<host>`, pointing to `https://<host>/actor`.
+- Unknown handles return `404` without revealing whether an account is suspended or never existed.
+
+```json
+{
+  "subject": "acct:alice@nodus.example",
+  "aliases": ["https://nodus.example/@alice", "https://nodus.example/users/alice"],
+  "links": [
+    {
+      "rel": "self",
+      "type": "application/activity+json",
+      "href": "https://nodus.example/users/alice"
+    }
+  ]
+}
+```
+
+### NodeInfo 2.0
+
+`GET /.well-known/nodeinfo` returns the standard JRD link list pointing to `GET /nodeinfo/2.0`. Alongside `software`, `protocols: ["activitypub"]`, `openRegistrations`, and usage totals, Nodus publishes an extension pointer under `metadata.nodus.sync`:
+
+```json
+{
+  "version": "2.0",
+  "protocols": ["activitypub"],
+  "metadata": {
+    "nodus": {
+      "sync": {
+        "protocol": "nodus.sync.v1",
+        "manifest": "https://nodus.example/.well-known/nodus-sync"
+      }
+    }
+  }
+}
+```
+
+Peers that only speak ActivityPub ignore `metadata.nodus.sync` harmlessly. Cooperating Nodus peers use it as a single-hop pointer to discover [Nodus Sync Protocol v1](../nodus-sync/) without probing blind paths.
+
+## Actors: `Person`, `Service`, and the Instance Actor
+
+Actor documents are served with `Content-Type: application/activity+json` (or `application/ld+json; profile="https://www.w3.org/ns/activitystreams"`) and always expose `id`, `preferredUsername`, `inbox`, `outbox`, `followers`, `following`, `endpoints.sharedInbox`, and `publicKey`.
+
+| Actor Kind | AP `type` | Why Nodus Chooses It |
+| --- | --- | --- |
+| **User accounts** | `Person` | Mastodon treats `Service` accounts as bots and suppresses them in some surfaces; normal users default to `Person`. |
+| **Feed groups / bots** | `Service` (or `Group` where applicable) | Distinguishes automated or group actors cleanly from individual people while keeping the same key/inbox contract. |
+| **Instance actor** | `Application` / `Service` at `/actor` | Signs outbound `GET` fetches (including Authorized Fetch lookups), remote polls, and NSP v1 peer requests without borrowing any user's key. |
+
+Each account owns its own **RSA-2048** keypair generated at registration. Nodus never shares a signing key across user accounts: a compromised key can never impersonate unrelated actors on the same instance.
+
+```json
+{
+  "@context": [
+    "https://www.w3.org/ns/activitystreams",
+    "https://w3id.org/security/v1"
+  ],
+  "id": "https://nodus.example/users/alice",
+  "type": "Person",
+  "preferredUsername": "alice",
+  "inbox": "https://nodus.example/users/alice/inbox",
+  "outbox": "https://nodus.example/users/alice/outbox",
+  "followers": "https://nodus.example/users/alice/followers",
+  "following": "https://nodus.example/users/alice/following",
+  "endpoints": { "sharedInbox": "https://nodus.example/inbox" },
+  "publicKey": {
+    "id": "https://nodus.example/users/alice#main-key",
+    "owner": "https://nodus.example/users/alice",
+    "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"
+  }
+}
+```
+
+## draft-cavage RSA-2048 HTTP Signatures
+
+Every inbound inbox delivery (`POST /users/:name/inbox` and `POST /inbox` shared inbox) is verified using **draft-cavage HTTP Signatures** with `RSASSA-PKCS1-v1_5-SHA256` (`rsa-sha256`).
+
+Nodus enforces RSA-2048 rather than Ed25519 at the ActivityPub layer for practical interoperability: Mastodon and much of the existing Fediverse reject Ed25519-only signatures.
+
+```http
+POST /inbox HTTP/1.1
+Host: nodus.example
+Date: Tue, 29 Dec 2026 20:45:12 GMT
+Digest: SHA-256=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+Content-Type: application/activity+json
+Signature: keyId="https://remote.example/users/bob#main-key",algorithm="rsa-sha256",headers="(request-target) host date digest",signature="..."
+```
+
+<Steps>
+1. **Read body with a hard size cap** and compute its `SHA-256` hash once before attempting JSON parsing.
+2. **Verify `Digest` header (`INV-AP-01`)** using a constant-time comparison against `SHA-256=<base64>`. Reject missing or mismatched digests immediately with `401`—zero remote network fetches occur.
+3. **Check `Date` clock skew** before looking up any key. Inbox deliveries outside the accepted replay window are rejected with `401` so stale captured requests cannot be replayed later.
+4. **Verify signed headers:** the signature must cover `(request-target)`, `host`, `date`, and `digest` (on body-bearing requests).
+5. **Lookup `keyId` public key** from the local cache (stripping the `#main-key` fragment to resolve the owning actor document). Verify that the fetched actor's `id` shares origin with `keyId`.
+6. **Automatic key-rotation refresh:** if cryptographic verification fails against a cached key, Nodus re-fetches the peer's actor document **exactly once** to adopt a rotated `publicKeyPem` (in case an actor `Update` was missed or delayed) and retries verification before rejecting.
+</Steps>
+
+<Aside type="caution" title="Why Digest must precede key lookup (INV-AP-01)">
+  If a server fetched remote `keyId` URLs before validating `Digest` and `Date`, any unauthenticated sender could weaponize `POST /inbox` into an SSRF amplification loop against third-party hosts. Enforcing `Digest` + clock skew inside `nodus-server-federation::prepare` guarantees forged payloads fail purely locally.
+</Aside>
+
+### Origin Binding & SSRF Protection
+
+During key resolution and outbound actor fetching, Nodus enforces strict origin and IP validation:
+
+- `keyId` must share scheme and host origin with the resolved actor `id`.
+- Every outbound HTTP client pins connections to SSRF-validated public addresses.
+- Plain HTTP and private addresses are rejected unless explicitly allowlisted for local development labs via `NODUS_ALLOW_INSECURE_PEERS` or `NODUS_ALLOW_PRIVATE_HOSTS` (two independent allowlists—neither implies the other).
+
+## Authorized Fetch (Secure Mode)
+
+Some instances refuse unsigned reads of actor profiles, notes, and statuses to restrict scraping or enforce domain blocks. Nodus supports this mode on both sides:
+
+- **Outbound:** When fetching remote actors or statuses, Nodus signs `GET` requests with the **instance actor's** key (`/actor`) so Authorized Fetch peers answer reliably.
+- **Inbound (`NODUS_AUTHORIZED_FETCH=true`):** Nodus middleware in `crates/api/src/authorized_fetch.rs` rejects unsigned `GET`/`HEAD` reads of `/actor`, `/users/*`, `/objects/*`, `/statuses/*`, and requests asking for `application/activity+json` (or `ld+json`) unless they carry either a valid local bearer session or a valid HTTP Signature.
+
+Crucially, **five route prefixes bypass Authorized Fetch middleware**:
+
+| Bypassed Prefix | Reason |
+| --- | --- |
+| `/.well-known/*` | WebFinger, NodeInfo pointer, and `/.well-known/nodus-sync` must be readable before a peer knows any key. |
+| `/nodeinfo/*` | Directories and peer discovery read NodeInfo prior to establishing keys or relationships. |
+| `/api/*` | Client REST/SSE/WS endpoints enforce their own OAuth/session bearer authentication. |
+| `/media/*` | Media proxy/asset delivery uses its own signing/cache rules. |
+| `/federation/sync/*` | [Nodus Sync Protocol v1](../nodus-sync/) enforces instance-actor HTTP Signatures directly on every endpoint (both draft-cavage and RFC 9421). |
+
+## Transactional Inbox & Outbox Intake
+
+Once signature verification passes, Nodus processes the incoming activity atomically inside a Postgres transaction:
+
+- **Idempotency is keyed on the activity `id`, never on body hash.** Duplicate retries of the same `Follow` collapse cleanly, while two distinct `Create` activities with identical text both persist.
+- **Side effects wait outside the transaction.** Outbound HTTP replies (for example, `Accept` for a `Follow`) and fan-out deliveries commit as rows in `federation_delivery` with no lock held over the network call.
+- **Outbox reads** (`GET /users/:name/outbox`) expose `OrderedCollection` pages containing **only** public/unlisted items when viewed by unauthenticated or non-follower peers, returning normalized ActivityPub `Create(Note)` or `Question` wrappers.
+
+With identity, signatures, and intake verified, the next page examines what actually flows *inside* those envelopes: visibility addressing, every supported activity type, polls, quotes, tombstones, and outbound delivery guarantees.
+
+---
+
+**Next:** [1.3 Activities, Addressing & Delivery Guarantees →](../activitypub-objects/)

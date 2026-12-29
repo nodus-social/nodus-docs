@@ -1,0 +1,82 @@
+---
+title: "3.1 How the Pieces Fit Together"
+description: "A big-picture map of the six Nodus repositories and how a single post travels from a remote Fediverse server to your screen."
+---
+
+import { Aside, Steps } from "@astrojs/starlight/components";
+
+Nodus is modular without being chaotic. Rather than stuffing every concern into one giant monolith or scattering logic across dozens of loosely coordinated microservices, the project organizes itself into **six focused repositories** plus this documentation portal—each with a crisp responsibility and a one-way dependency flow.
+
+## Tracing a Post From Remote Server to Your Screen
+
+Before examining each repository in isolation, follow a single public post published by `@alice@remote.example` as it arrives on Nodus and reaches your browser:
+
+```mermaid
+flowchart LR
+  Remote["Remote Server (AP / NSP / Misskey)"] --> Ingest["nodus-backend (Federation / NSP)"]
+  Ingest --> DB["PostgreSQL + pgvector"]
+  DB --> Api["nodus-backend API + Recommender"]
+  Api --> Sdk["nodus-sdk (State Machine + Cache)"]
+  Sdk --> Web["nodus-web (SSR + WASM)"]
+```
+
+<Steps>
+  1. **Ingestion (`nodus-backend`):** The post enters via ActivityPub `POST /inbox`, polite hybrid backfill (`sync`/`misskey`), or a live **Nodus Sync Protocol v1** subscription (`sync-listener`). Signatures, `_nodus_sync_version` freshness guards, and visibility rules run before anything is persisted.
+  2. **Durable Storage (`crates/store`):** Every SQL write flows through `nodus-backend`'s single SQL seam into PostgreSQL. A `fan_out` job is enqueued atomically in the same transaction (`FOR UPDATE SKIP LOCKED`), while media metadata (natural dimensions + BlurHash) and optional translation caches attach cleanly.
+  3. **Serving & Optional Discovery (`api` + `nodus-recommender`):** The API serves canonical Nodus, Mastodon v1/v2, and Misskey-compatible responses alongside SSE/WebSocket streaming (using Redis pub/sub across replicas when configured). Separately, `nodus-recommender` reads public graph data to keep optional discovery feeds fresh without slowing down `nodus-api`.
+  4. **Client State Machine (`nodus-sdk`):** Whether running natively or compiled to `wasm32`, `nodus-sdk` receives the post over `nodus-protocol` (or the thin Mastodon/Misskey adapters), updates `LinkedChunk` timelines and LRU-bounded stores inside `AppState`, and persists warm state via `VersionedPersistence`.
+  5. **Instant Rendering (`nodus-web`):** On a cold request, `nodus-web-server` renders complete HTML with a `#nodus-page` JSON island. Once hydrated, `nodus-web-client` adopts that island before mount, memoizes reactive reads, reserves exact media aspect ratios, and commits warm clicks in **0 ms**.
+</Steps>
+
+## The Six Repositories at a Glance
+
+| Repository | Rust Edition | Role in the Stack | Key Outputs / Crates |
+| --- | --- | --- | --- |
+| **`nodus-backend`** | **2021** | Instance server API, auth/OIDC, storage & migrations, gRPC service boundaries, ActivityPub & Misskey backfill, NSP provider/listener roles. | `crates/{core,store,api,federation,worker,auth,prune}`, 10 role images + `nodus` umbrella binary |
+| **`nodus-server-sdk`** | 2024 | Shared server-side ActivityPub core, federation helpers, extensions, service auth (`x-nodus-service-secret`), and **Nodus Sync Protocol v1** wire primitives. | `nodus-server-sdk`, `sync-protocol` (DTOs, SHA-256 digests, coalescer, `GapTracker`) |
+| **`nodus-recommender`** | 2024 | Optional, independently deployable discovery engine (`nodus-feed` read-heavy API + `nodus-calc` async worker) with `pgvector` migrations. | `core`, `store`, `feeds`, `calculator` |
+| **`nodus-sdk`** | 2024 | Nodus-first client SDK (`matrix-rust-sdk`-inspired): canonical HTTP/WS/SSE transport, thin Mastodon & Misskey adapters, `AppState` & `Command` state machine, offline `SendQueue`. | `nodus-shared`, `nodus-client-core`, `nodus-protocol`, `nodus-mastodon`, `nodus-misskey`, `nodus-state`, `nodus-runtime`, `nodus-persist`, `nodus-discovery`, `nodus-client-sdk` |
+| **`nodus-web`** | 2024 | Leptos SSR/CSR frontend (`nodus-web-server` + `nodus-web-client` wasm32). Renders SDK state with zero scoring logic and enforces a11y/perf guards. | `nodus-web-server`, `nodus-web-client`, `nodus-ui`, `nodus-route`, `nodus-pages` |
+| **`nodus-aio`** | 2024 | All-in-one master container and setup wizard orchestrating sibling role containers for fast single-host self-hosting. | `nodus-aio` wizard & container orchestrator |
+
+Alongside these six Rust repositories sits **`nodus-docs`** (Astro 7 / Starlight + Deno 2)—the 5-book portal you are reading now, plus the XML specification compiler that emits `protocol.json` for automated contract tests in `server-sdk` and `nodus-backend`.
+
+## How Dependencies Flow Between Repos
+
+Keeping cross-repository changes safe requires one strict directional order:
+
+```mermaid
+flowchart LR
+  ServerSdk["nodus-server-sdk (AP + NSP)"] --> Backend["nodus-backend (Edition 2021)"]
+  ClientSdk["nodus-sdk (Protocol + State)"] --> Backend
+  ClientSdk --> Recommender["nodus-recommender (Feed + Calc)"]
+  ClientSdk --> Web["nodus-web (SSR + WASM)"]
+  Backend --> Aio["nodus-aio (Orchestrator)"]
+  Web --> Aio
+```
+
+<Aside type="caution" title="Upstream-first push order">
+  Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and
+  `nodus-backend@main`. Always push **`nodus-sdk`** and **`nodus-server-sdk`**
+  *before* pushing changes that rely on them in `nodus-recommender`,
+  `nodus-backend`, or `nodus-web`.
+</Aside>
+
+## Service Boundaries: Monolith First, Split When Ready
+
+Even inside `nodus-backend`, domain boundaries are explicit before you ever run multiple containers:
+
+- **One contract, two transports:** Domain crates (`accounts`, `statuses`, `timelines`, `federation`, `media`, `search`, `notifications`, `store`) share protobuf/service traits. In-process adapters avoid loopback overhead in the single `nodus` binary; split mode uses gRPC clients authenticated with per-service `x-nodus-service-secret` headers (with `--ipc=grpc` planned in the service-boundary design for local Unix-socket contract testing).
+- **Ten focused production role images:** `api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, and `sync-listener`.
+- **Two planes on the client:** `nodus-sdk` talks directly to the user's instance over `InstanceApi` (the **data plane**) and optionally to `nodus-recommender` over `Discovery` (the **discovery plane**). If the recommender is absent or unreachable, timelines, posting, and profiles keep working without interruption.
+- **No direct RPC between `nodus-feed` and `nodus-calc`:** Both recommender services share PostgreSQL with separate database roles (`nodus_feeds` is read-only on derived ranking tables; `nodus_calculator` owns writes and retention). Redis accelerates token caches, rate buckets, and global locks, yet stays safely degradable.
+
+## How the Same Code Targets Servers and Browsers
+
+A crucial invariant protects `nodus-sdk` and `nodus-web` from subtle divergence:
+
+- Crates that own state (`nodus-state`, `nodus-persist`, `nodus-runtime`) have **zero HTTP runtime dependencies** (`reqwest`, `tokio`, `sqlx`).
+- Only transport crates (`nodus-protocol` feature-gated for `native`/`wasm`, and `nodus-discovery`) switch between `reqwest` and `gloo-net`/`web-sys`.
+- Every CI pipeline runs `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, and `--target wasm32-unknown-unknown` clippy for both `nodus-protocol` and `nodus-web-client`.
+
+Next up: [3.2 Architectural Decisions & Trade-offs](../decisions/)

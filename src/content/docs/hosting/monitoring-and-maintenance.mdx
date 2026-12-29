@@ -1,0 +1,87 @@
+---
+title: 4.2 Health Checks, Pruning & Troubleshooting
+description: Monitor /healthz and /readyz probes, hourly nodus-prune retention and NSP log compaction, gRPC Control triggers, pg_dump backups, and a symptom-to-fix playbook.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Once Nodus is running, day-to-day maintenance is intentionally minimal: PostgreSQL holds authoritative state, `nodus-prune` handles retention and NSP v1 event log compaction hourly, and every HTTP and worker process exposes clear liveness/readiness probes or gRPC control triggers.
+
+## 1. HTTP Health Endpoints (`/healthz` and `/readyz`)
+
+Every HTTP backend role exposes two probe endpoints on its bind address:
+
+| Endpoint | Checks | Healthy | Unhealthy | Use for |
+| --- | --- | --- | --- | --- |
+| `GET /healthz` | Process event loop responds (never touches Postgres) | `200 ok` | Connection refused / timeout | Container / Kubernetes **liveness** probe |
+| `GET /readyz` | Postgres responds **and** `_sqlx_migrations` has no unapplied or failed row (`INV-HOST-03`) | `200 ok` | `503 not ready` | Load balancer / **readiness** probe |
+
+<Aside type="note" title="Never wire /readyz as a restart liveness probe">
+  If PostgreSQL restarts briefly, `/readyz` returns `503` so proxies stop routing traffic to affected pods, while `/healthz` stays `200` so the orchestrator does not crash-loop healthy API containers.
+</Aside>
+
+## 2. Automated Retention & Compaction (`nodus-prune`)
+
+`nodus-prune` runs on a 1-hour tick (`TICK = 3600s`) and performs five idempotent maintenance sweeps:
+
+1. **Orphaned media cleanup:** removes local uploads unreferenced by any live status, avatar/header, profile style, client style, library cover, or scheduled post after a 24-hour grace window, then unlinks unreferenced SHA-256 digests and expired compressed variants.
+2. **Account tombstone erasure:** purges accounts whose deletion grace period (`NODUS_ACCOUNT_DELETE_GRACE_DAYS`, default `30`) has elapsed (up to `100` accounts per hourly pass).
+3. **Link-preview pruning:** drops stale cached URL previews (7-day window) and preview rows orphaned by soft-deleted statuses.
+4. **Remote status TTL:** removes unreferenced cached remote statuses older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`, batch `500`/hour; `0` disables). Followed authors and locally interacted statuses are never removed.
+5. **NSP v1 event log compaction:** deletes `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` (default `604800` = 7 days) and expired leases, atomically advancing `sync_meta.log_floor_seq` so late peers receive an exact `410 cursor_expired` response triggering snapshot resync.
+
+## 3. gRPC `Control` Triggers on Background Workers
+
+`scan`, `prune`, `calc`, and `sync-listener` expose an optional gRPC `Control` service when `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` is set (never both). Use it to wake a worker immediately without waiting for its next timer tick:
+
+| Worker | Accepted `TriggerRequest.work` values | Effect |
+| --- | --- | --- |
+| `prune` | `""` or `"prune"` | Queues an immediate retention & NSP compaction pass |
+| `scan` | `""` or scanner work name | Triggers an immediate scanner sweep |
+| `calc` | `""` or maintenance work name | Triggers a recommender maintenance tick |
+| `sync-listener` | `""`, `"sync"`, or `"reconcile"` | Triggers immediate NSP catch-up or Level 1 dedup reconciliation |
+
+Example trigger using `grpcurl` against a TCP telemetry bind (replace with `-unix /run/nodus/prune.sock` for socket mode):
+
+```sh
+grpcurl -plaintext -d '{"work":"prune"}' 127.0.0.1:3102 \
+  nodus.control.Control/Trigger
+
+grpcurl -plaintext -d '{"work":"reconcile"}' 127.0.0.1:3104 \
+  nodus.control.Control/Trigger
+```
+
+## 4. Backup & Verification Routine
+
+Back up three things together — losing any one leaves a partial restore:
+
+1. **PostgreSQL database** (daily custom-format dump with retention rotation):
+   ```sh
+   pg_dump "$NODUS_DATABASE_URL" -Fc -f "/var/backups/nodus-$(date +%F).dump"
+   find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
+   ```
+2. **Environment & keys:** `/etc/nodus/nodus.env` (contains `TOKEN_ENC_KEY`), `/etc/nodus/keys/federation.pem`, and `/etc/nodus/Caddyfile`.
+3. **Media originals** (`NODUS_MEDIA_DIR`). Compressed variants can be regenerated from originals, so backing up originals first saves substantial storage.
+
+Test restoring a dump periodically into a disposable database to confirm your backups are readable (`pg_restore --list nodus-YYYY-MM-DD.dump | head`).
+
+## 5. Symptom-to-Fix Troubleshooting Playbook
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| `GET /readyz` returns `503 not ready` | Postgres unreachable or `_sqlx_migrations` has an unapplied/failed row | Check `NODUS_DATABASE_URL`, verify Postgres health, and run `--migrate-only`. Inspect `_sqlx_migrations` via `psql`. |
+| Streaming hangs or disconnects after 60 s | Reverse proxy buffering or short read timeout | Confirm `flush_interval -1` and `read_timeout 0` on `/api/v1/streaming*`, `/api/v1/remote_timelines/*`, and `/federation/sync/v1/*`. |
+| Remote peers fail HTTP Signature checks | System clock drift or wrong/missing `NODUS_FEDERATION_KEY_PATH` | Verify NTP sync (`timedatectl status`), check key file permissions (`0600`, uid `10001`), and confirm `NODUS_BASE_URL` matches the public URL. |
+| All visitors share one rate-limit bucket / `429` | Missing or wrong `NODUS_TRUSTED_PROXIES` or `NODUS_INTERNAL_SOURCES` | Add Caddy's exact IP/CIDR to `NODUS_TRUSTED_PROXIES` and SSR host CIDR to `NODUS_INTERNAL_SOURCES` on every `api` replica. |
+| `feed` returns `503 sync_disabled` | `TOKEN_ENC_KEY` missing or invalid | Generate with `openssl rand -base64 32` (**no `NODUS_` prefix**) and persist in both `feed` and `calc`. |
+| Video uploads fail or stall | Missing `ffmpeg`/`ffprobe` or `libvpx` encoder | Run `ffmpeg -encoders \| grep libvpx` on the media host; keep `NODUS_MEDIA_VIDEO_CODEC=vp8` on CPU-only hosts. |
+| NSP peer receives `403` on full sync | `NODUS_SYNC_FULL_POLICY=allowlist` without peer domain | Add the approved peer domain (lowercase, comma-separated) to `NODUS_SYNC_FULL_ALLOWLIST` and restart `sync-provider`. |
+| NSP peer receives `410 cursor_expired` | Peer fell behind more than `NODUS_SYNC_EVENT_RETENTION_SECS` (7 days) | Expected behavior — the peer should re-bootstrap via `/snapshot` from the new `log_floor_seq`. |
+| Startup fails naming `NODUS_REQUIRE_EMAIL_CONFIRMATION` | Confirmation enabled without `NODUS_SMTP_HOST` | Configure `NODUS_SMTP_HOST` + `NODUS_SMTP_FROM` first, verify mail delivery, then enable confirmation. |
+| Disk `/` reaches 95%+ on backend host | Unpruned Docker image layers or unpacked `nodus-web` tarball | Run `docker image prune -f`; never extract `nodus-web` onto a tight backend `/`. |
+
+## Continue to Book 3
+
+Now that your Nodus instance is deployed, secured, and monitored, dive into the wire protocols and federation invariants behind it:
+
+**[Continue to Book 3: Protocols & Federation →](../../protocols/)**

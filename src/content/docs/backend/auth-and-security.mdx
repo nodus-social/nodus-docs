@@ -1,0 +1,94 @@
+---
+title: 3.3 OAuth 2.1, Custom OIDC, Invites & Session Security
+description: Built-in OAuth 2.1 with real revocation, custom OIDC IdPs, invites and approvals, NODUS_TRUSTED_PROXIES IP extraction, and session IP profiling.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Authentication lives in **`nodus-backend/crates/auth/`**, keeping login, consent, token lifecycle, invitations, external SSO, and anomaly detection decoupled behind a single storage boundary. It can run mounted inside the monolith (behind the `auth` feature) or as a dedicated surface with its own security policy.
+
+## Built-In OAuth 2.1 & Real Server-Side Revocation
+
+`crates/auth/` implements Mastodon-compatible application registration, PKCE-capable authorization codes (`oauth_code`), bearer access tokens (`oauth_token`), TOTP 2FA (`totp.rs`), and password-reset flows (`password_reset.rs`, `password_reset_mail.rs`, `password_reset_pages.rs`).
+
+Key security properties:
+
+- **Token hashing & short caching:** Tokens are hashed (`token_hash`) in Postgres and cached briefly by digest (~60 s) so every request checks revocation and expiry cleanly.
+- **Real server-side revocation on sign-out:** Signing out or revoking a session sets `revoked_at` on the backing `oauth_token` / `auth_session` rows immediately — tokens are never treated as unrevocable stateless JWTs.
+- **Missing/expired contract:** API endpoints return HTTP `401` with the Mastodon JSON error body, never an HTML login redirect.
+
+## Custom OpenID Connect (OIDC) Providers (`crates/auth/src/oidc.rs`)
+
+Operators can attach any standards-compliant OIDC identity provider (Keycloak, Authentik, Authelia, Pocket ID, Okta, etc.) purely via environment variables:
+
+| Environment Variable | Default | Description |
+| --- | --- | --- |
+| `NODUS_OIDC_ISSUER` | *(required to enable)* | Issuer base URL (trailing slash stripped) |
+| `NODUS_OIDC_CLIENT_ID` | *(required)* | Registered OIDC client ID |
+| `NODUS_OIDC_CLIENT_SECRET` | *(required)* | Registered OIDC client secret |
+| `NODUS_OIDC_PROVIDER_NAME` | `"SSO"` | Button/label shown on the sign-in screen |
+| `NODUS_OIDC_SCOPES` | `"openid profile email"` | Requested OAuth scopes |
+| `NODUS_OIDC_REDIRECT_URI` | `https://{NODUS_DOMAIN}/auth/oidc/callback` | Callback URL registered at the IdP |
+
+External identities bind to local accounts through `oidc_identities` (`0086_invites_and_oidc.sql`), keyed by `(issuer, subject)` with an `account_id` foreign key (`ON DELETE CASCADE`) and optional `email`.
+
+### Invite-Only & Approval-Gated Onboarding
+
+The same migration (`0086_invites_and_oidc.sql`) adds the `invites` table:
+
+- `code` (unique invite string), `created_by` (account ID), `max_uses` (`CHECK (max_uses > 0)`), `uses` (`CHECK (uses >= 0)`), optional `expires_at`, and `note`.
+- During OIDC sign-up, any `?invite=<code>` query parameter is preserved inside an `HttpOnly` cookie (`nodus_oidc_state`) across the external redirect so invite-only and admin-approval rules behave **identically** for local and SSO registrations.
+
+## Trusted Proxy IP Extraction (`NODUS_TRUSTED_PROXIES`)
+
+Rate limits and login anomaly checks depend on knowing the real client IP without letting attackers spoof `X-Forwarded-For` or `Forwarded` headers.
+
+<Aside type="caution" title="Never Trust Raw Forwarded Headers">
+  Real client IPs are extracted **only** when the immediate peer address belongs to **`NODUS_TRUSTED_PROXIES`**. Direct or untrusted connections ignore client-supplied forwarding headers completely.
+</Aside>
+
+## Privacy-Preserving Session Security (`crates/auth/src/security.rs`)
+
+Instead of logging raw IP addresses forever, `0088_session_security.sql` and `crates/auth/src/security.rs` detect anomalous sign-ins using only **truncated network prefixes** (`/24` for IPv4, `/48` for IPv6) and **coarse device families** (such as `"Firefox on Linux"` or `"Chrome on Android"`).
+
+Known pairs live in `account_known_network` and expire automatically after **`KNOWN_NETWORK_RETENTION_DAYS = 90`**.
+
+```mermaid
+flowchart TD
+  LOGIN["New sign-in (prefix, device, used_2fa)"]
+  FIRST{"known_networks empty?"}
+  MATCH{"Exact prefix + device match?"}
+  RISK{"rapid_jump OR (new prefix & new device)?"}
+  QUIET["Quiet (seed baseline / allow)"]
+  NOTIFY["Notify user (no quarantine)"]
+  QUAR["Notify + quarantine 24h if !used_2fa"]
+
+  LOGIN --> FIRST
+  FIRST -->|"yes"| QUIET
+  FIRST -->|"no"| MATCH
+  MATCH -->|"yes"| QUIET
+  MATCH -->|"no"| RISK
+  RISK -->|"yes"| QUAR
+  RISK -->|"no"| NOTIFY
+```
+
+### Anomaly Classification Matrix (`analyze_login`)
+
+| Condition | `reason` | `notify_user` | `suspicious` (24 h Quarantine)? |
+| --- | --- | --- | --- |
+| First login (`known_networks` empty) | `None` | `false` | `false` |
+| Exact `(ip_prefix, device_family)` match | `None` | `false` | `false` |
+| New network only | `"new_network"` | `true` | `false` |
+| New device only | `"new_device"` | `true` | `false` |
+| Unrecognized network **and** device | `"new_network_and_device"` | `true` | **`!used_2fa`** |
+| Unrecognized network while another network was active within `RAPID_JUMP_MINUTES = 10` | `"rapid_network_change"` | `true` | **`!used_2fa`** |
+
+### Suspicious-Session Quarantine (`is_quarantined`)
+
+When a sign-in is flagged `suspicious = true` and `verified_at IS NULL`, it remains quarantined for **`SUSPICIOUS_QUARANTINE_HOURS = 24`**:
+
+- The quarantined flag is persisted on `auth_session`, `oauth_code`, and `oauth_token` so it cannot be bypassed by completing an OAuth exchange.
+- During the 24-hour window, an unverified suspicious session is **blocked from revoking established sessions or app authorizations**, stopping a hijacked password-only login from locking out the real owner.
+- Completing the sign-in with 2FA (`used_2fa = true`) skips quarantine while still sending the anomaly notification so the owner stays informed.
+
+Next: [4.1 nodus-recommender: Similarity, Ranking & Diversity](../recommender/).

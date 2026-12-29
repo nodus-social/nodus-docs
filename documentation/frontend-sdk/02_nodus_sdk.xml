@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="frontend_nodus_sdk" title="Nodus Client SDK (nodus-sdk)" part="design">
+  <description
+    summary="matrix-rust-sdk-inspired local state machine: Nodus-first nodus-protocol with thin Mastodon and Misskey adapters">
+    <section name="architecture" title="Nodus-First Layered Design">
+      <![CDATA[
+`nodus-sdk` (Rust edition 2024) is the canonical client runtime shared by `nodus-web` and third-party native or `wasm32` apps. Rather than making Mastodon the core, **Nodus (`nodus-protocol`) is the single source of truth** and Mastodon/Misskey are thin adapters (`default = ["mastodon", "misskey"]`):
+
+```mermaid
+flowchart TD
+  App["nodus-web / 3rd-party Client"] --> State["AppState &amp; Command State Machine"]
+  State --> Cache["LinkedChunk + LRU + VersionedPersistence"]
+  State --> Queue["SendQueue (online/offline flush)"]
+  State --> Sync["SyncService + WeakSdk Stream Sinks"]
+  Sync --> Proto["nodus-protocol (Canonical HTTP/WS/SSE)"]
+  Proto --> Mastodon["Thin Mastodon Adapter"]
+  Proto --> Misskey["Thin Misskey Adapter"]
+```
+      ]]>
+    </section>
+    <section name="client_features" title="Core Capabilities for Client Authors">
+      <![CDATA[
+- **In-flight deduplication:** SDK owns page and timeline request deduplication so rapid tab/scroll switches never stampede servers.
+- **Persistent caching:** `VersionedPersistence` stores compact state under `nodus-sdk-cache:v1:` on web (`BrowserPersistence`) or native storage.
+- **Offline `SendQueue`:** Queues mutations offline and flushes cleanly when `online` fires.
+- **Rich metadata parity:** Parses natural media dimensions (`meta.original` / `meta.small`), per-image sensitivity, blurhashes, avatar decorations, roles/badges, custom emoji reactions, Skeb/external links, and `isCat`.
+      ]]>
+    </section>
+  </description>
+  <invariant id="INV-SDK-01" severity="must" title="Canonical nodus-protocol Consumption">
+    `nodus-web` consumes `nodus-protocol` directly with zero direct `nodus-mastodon` references while preserving full Mastodon and Misskey compatibility through SDK adapters.
+  </invariant>
+</doc>

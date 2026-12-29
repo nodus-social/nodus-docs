@@ -1,0 +1,82 @@
+---
+name: Pages
+
+# Publishes the generated documentation to GitHub Pages from the artifact CI
+# produced in the run that triggered this workflow.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the site CI built
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch'
+
+      - uses: denoland/setup-deno@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          deno-version: v2.x
+
+      - name: Install the stylesheet toolchain
+        if: github.event_name == 'workflow_dispatch'
+        run: deno install --allow-scripts
+
+      - name: Build the site
+        if: github.event_name == 'workflow_dispatch'
+        run: deno task build
+
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Package the downloaded artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Package the locally built site
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/generated/docs
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

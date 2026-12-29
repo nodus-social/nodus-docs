@@ -1,0 +1,207 @@
+<?xml version="1.0" encoding="utf-8"?>
+<protocol name="nodus_sync_shared_types" title="Shared NSP v1 Types" part="protocol" version="1">
+  <description summary="Canonical enums and wire DTOs defined in server-sdk/crates/sync-protocol" />
+
+  <enum name="conformance_level" crate="nodus-sync-protocol">
+    <description summary="Protocol conformance levels advertised in sync_manifest" />
+    <entry name="dedup" value="0"
+      summary="Stateless eventless reconciliation without leases or event log" />
+    <entry name="stream" value="1"
+      summary="Stateful leases, 7-day event log, delta, stream, and snapshot" />
+  </enum>
+
+  <enum name="full_sync_policy" crate="nodus-sync-protocol">
+    <description summary="Policy governing instance_public full-sync leases" />
+    <entry name="allowlist" value="0" summary="Default: only operator-allowlisted peer domains" />
+    <entry name="open" value="1" summary="Any verified non-blocked peer domain" />
+    <entry name="disabled" value="2" summary="Full-sync leases rejected" />
+  </enum>
+
+  <enum name="sync_scope" crate="nodus-sync-protocol">
+    <description summary="Subscribable public data scopes in dependency order" />
+    <entry name="emojis" value="0" summary="Public custom emojis" />
+    <entry name="profiles" value="1" summary="Public actor profiles" />
+    <entry name="groups" value="2" summary="Public feed groups" />
+    <entry name="libraries" value="3" summary="Public libraries" />
+    <entry name="statuses" value="4" summary="Public statuses" />
+    <entry name="deletes" value="5" summary="Public deletion tombstones" />
+    <entry name="threads" value="6" summary="Public thread structure" />
+    <entry name="interactions" value="7" summary="Globally coalesced status counters" />
+    <entry name="graphs" value="8" summary="Public follow/boost graphs" />
+    <entry name="public_timeline" value="9" summary="Public timeline feed stream" />
+  </enum>
+
+  <enum name="sync_op" crate="nodus-sync-protocol">
+    <description summary="Mutation kind carried on delta_event" />
+    <entry name="upsert" value="0" summary="Create or update entity state" />
+    <entry name="delete" value="1" summary="Explicit removal" />
+    <entry name="tombstone" value="2" summary="Versioned tombstone preserving deletion" />
+    <entry name="counters" value="3" summary="Coalesced interaction counter update" />
+  </enum>
+
+  <enum name="entity_kind" crate="nodus-sync-protocol">
+    <description summary="Entity discriminator for versions and reconciliation buckets" />
+    <entry name="status" value="0" summary="Public status or note" />
+    <entry name="account" value="1" summary="Public actor profile" />
+    <entry name="thread" value="2" summary="Public thread" />
+    <entry name="graph" value="3" summary="Public relationship edge" />
+    <entry name="group" value="4" summary="Public feed group" />
+    <entry name="library" value="5" summary="Public library" />
+    <entry name="emoji" value="6" summary="Custom emoji" />
+  </enum>
+
+  <enum name="filter_mode" crate="nodus-sync-protocol">
+    <description summary="Scope matching mode on leases, snapshots, and reconciliation" />
+    <entry name="watch" value="0" summary="Match only listed actor and entity URIs" />
+    <entry name="instance_public" value="1" summary="Match all policy-permitted public entities" />
+  </enum>
+
+  <enum name="gap_action" crate="nodus-sync-protocol">
+    <description summary="Recovery directive carried inside stream_gap" />
+    <entry name="pull_delta" value="0" summary="Fill missed range via POST /delta" />
+    <entry name="reconcile" value="1" summary="Execute Level 1 SHA-256 reconciliation" />
+  </enum>
+
+  <enum name="sync_error_code" crate="nodus-sync-protocol">
+    <description summary="Canonical non-2xx NSP error codes" />
+    <entry name="invalid_request" value="0" summary="Malformed JSON or missing fields" />
+    <entry name="invalid_range" value="1" summary="after_seq exceeds up_to_seq" />
+    <entry name="signature_invalid" value="2" summary="HTTP Signature or Digest failure" />
+    <entry name="clock_skew" value="3" summary="Missing or stale Date header" />
+    <entry name="peer_suspended" value="4" summary="Peer domain is blocked" />
+    <entry name="scope_denied" value="5" summary="Requested scope not granted" />
+    <entry name="policy_denied" value="6" summary="Blocked by full_sync_policy" />
+    <entry name="lease_not_found" value="7" summary="Unknown or unowned lease" />
+    <entry name="lease_limit_reached" value="8" summary="Active lease cap exceeded" />
+    <entry name="stream_limit_reached" value="9" summary="Active stream cap exceeded" />
+    <entry name="cursor_expired" value="10" summary="after_seq older than log_floor_seq" />
+    <entry name="lease_expired" value="11" summary="Lease expired or revoked" />
+    <entry name="limit_exceeded" value="12" summary="Batch or filter size exceeds policy" />
+    <entry name="rate_limited" value="13" summary="Honor Retry-After cooldown" />
+    <entry name="peer_paused" value="14" summary="Domain pause active" />
+    <entry name="sync_unavailable" value="15" summary="Transient provider storage failure" />
+  </enum>
+
+  <message name="sync_policy" crate="nodus-sync-protocol">
+    <description summary="Operational limits advertised in sync_manifest" />
+    <field name="full_sync_policy" type="ref" ref="full_sync_policy"
+      summary="Access rule for instance_public leases" />
+    <field name="event_retention_secs" type="uint64"
+      summary="Retained event log window (default 604800)" />
+    <field name="interactions_coalesce_ms" type="uint64"
+      summary="Global dirty-status grouping window (default 3000)" />
+    <field name="default_batch_window_ms" type="uint64"
+      summary="Default live batch delay (0 for instant fan-out)" />
+    <field name="max_active_leases_per_peer" type="uint"
+      summary="Max concurrent leases per peer domain" />
+    <field name="max_active_streams_per_peer" type="uint"
+      summary="Max concurrent SSE/WS streams per peer" />
+    <field name="max_fetch_items" type="uint" summary="Upper bound on items per fetch call" />
+  </message>
+
+  <message name="sync_manifest" crate="nodus-sync-protocol">
+    <description summary="Discovery document returned by GET /.well-known/nodus-sync" />
+    <field name="protocol" type="string" summary="Constant nodus.sync.v1" />
+    <field name="conformance" type="array" element="conformance_level"
+      summary="Supported conformance levels" />
+    <field name="instance" type="string" summary="Canonical HTTPS base URL" />
+    <field name="origin_host" type="string" summary="Authoritative federation host" />
+    <field name="scopes" type="array" element="sync_scope" summary="Supported public scopes" />
+    <field name="policy" type="ref" ref="sync_policy" summary="Provider operational policy" />
+    <field name="log_floor_seq" type="uint64" summary="Oldest retained event sequence" />
+    <field name="log_head_seq" type="uint64" summary="Newest committed event sequence" />
+  </message>
+
+  <message name="sync_filter" crate="nodus-sync-protocol">
+    <description
+      summary="Subscription filter evaluated on both live fan-out and historical queries" />
+    <field name="mode" type="ref" ref="filter_mode" summary="watch or instance_public" />
+    <field name="actors" type="array" element="string" optional="true"
+      summary="Watched actor URIs in watch mode" />
+    <field name="entities" type="array" element="string" optional="true"
+      summary="Watched entity URIs in watch mode" />
+    <field name="origin_only" type="bool"
+      summary="Export only entities whose origin_host equals publisher" />
+  </message>
+
+  <message name="sync_lease" crate="nodus-sync-protocol">
+    <description summary="Active subscription lease state" />
+    <field name="lease_id" type="string" summary="Opaque nsp_ prefixed ULID" />
+    <field name="peer_domain" type="string" summary="Verified subscriber domain" />
+    <field name="granted_scopes" type="array" element="sync_scope" summary="Approved scopes" />
+    <field name="filter" type="ref" ref="sync_filter" summary="Active event filter" />
+    <field name="batch_window_ms" type="uint64" summary="Live batch delay (0 for instant)" />
+    <field name="suppress_ap_push" type="bool"
+      summary="Skip redundant public AP pushes while active" />
+    <field name="expires_at" type="timestamp" summary="Lease expiry timestamp" />
+    <field name="cursor_seq" type="uint64" summary="Last acknowledged sequence watermark" />
+  </message>
+
+  <message name="delta_event" crate="nodus-sync-protocol">
+    <description summary="Single ordered mutation event emitted by the provider" />
+    <field name="seq" type="uint64" summary="Monotonic log sequence number" />
+    <field name="occurred_at" type="timestamp" summary="Commit timestamp" />
+    <field name="scope" type="ref" ref="sync_scope" summary="Event scope" />
+    <field name="op" type="ref" ref="sync_op" summary="Mutation operation" />
+    <field name="entity_kind" type="ref" ref="entity_kind" summary="Entity discriminator" />
+    <field name="entity_uri" type="string" summary="Canonical entity URI" />
+    <field name="actor_uri" type="string" optional="true" summary="Author actor URI" />
+    <field name="origin_host" type="string" summary="Authoritative host" />
+    <field name="version" type="uint64" summary="Monotonic per-entity version" />
+    <field name="payload" type="json" summary="Public JSON payload or minimal tombstone" />
+  </message>
+
+  <message name="delta_batch" crate="nodus-sync-protocol">
+    <description summary="Live stream envelope preserving per-peer prev_to_seq continuity" />
+    <field name="lease_id" type="string" summary="Target lease identifier" />
+    <field name="from_seq" type="uint64" summary="First event sequence in batch" />
+    <field name="to_seq" type="uint64" summary="Last event sequence in batch" />
+    <field name="prev_to_seq" type="uint64" summary="Previous batch to_seq emitted to this peer" />
+    <field name="coalesced" type="bool" summary="Whether redundant updates were collapsed" />
+    <field name="events" type="array" element="delta_event" summary="Ordered events" />
+  </message>
+
+  <message name="bucket_digest" crate="nodus-sync-protocol">
+    <description summary="SHA-256 summary of sorted (entity_uri, version) pairs in one bucket" />
+    <field name="bucket" type="uint" summary="Deterministic SHA-256 bucket index" />
+    <field name="count" type="uint64" summary="Unique entity count in bucket" />
+    <field name="digest" type="string" summary="Lowercase hex SHA-256 digest" />
+  </message>
+
+  <message name="inventory_entry" crate="nodus-sync-protocol">
+    <description summary="Lightweight version entry returned during reconciliation" />
+    <field name="entity_kind" type="ref" ref="entity_kind" summary="Entity discriminator" />
+    <field name="entity_uri" type="string" summary="Canonical entity URI" />
+    <field name="version" type="uint64" summary="Current entity version" />
+  </message>
+
+  <message name="fetch_item_ref" crate="nodus-sync-protocol">
+    <description summary="Entity reference without version or payload" />
+    <field name="entity_kind" type="ref" ref="entity_kind" summary="Entity discriminator" />
+    <field name="entity_uri" type="string" summary="Canonical entity URI" />
+  </message>
+
+  <message name="fetch_entity" crate="nodus-sync-protocol">
+    <description summary="Hydrated public entity or tombstone returned by POST /fetch" />
+    <field name="entity_kind" type="ref" ref="entity_kind" summary="Entity discriminator" />
+    <field name="entity_uri" type="string" summary="Canonical entity URI" />
+    <field name="actor_uri" type="string" optional="true" summary="Author actor URI" />
+    <field name="origin_host" type="string" summary="Authoritative host" />
+    <field name="version" type="uint64" summary="Entity version" />
+    <field name="tombstoned" type="bool" summary="True if entity has been deleted" />
+    <field name="payload" type="json" summary="Public payload or null when tombstoned" />
+  </message>
+
+  <message name="sync_error_body" crate="nodus-sync-protocol">
+    <description summary="Canonical non-2xx JSON error envelope" />
+    <field name="error" type="string" summary="Human-readable diagnostic" />
+    <field name="code" type="ref" ref="sync_error_code" summary="Machine-readable error code" />
+    <field name="retry_after_secs" type="uint64" optional="true"
+      summary="Cooldown seconds for 429/503" />
+    <field name="log_floor_seq" type="uint64" optional="true"
+      summary="Current floor on cursor_expired" />
+    <field name="log_head_seq" type="uint64" optional="true" summary="Current head sequence" />
+    <field name="recovery" type="string" optional="true"
+      summary="Recommended recovery hint (e.g. reconcile)" />
+  </message>
+</protocol>

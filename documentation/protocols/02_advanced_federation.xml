@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="protocols_advanced_federation" title="Advanced Federation &amp; Misskey Hybrid"
+  part="design">
+  <description
+    summary="Why pure ActivityPub falls short and how Nodus combines Misskey native APIs, polite backfill, and window reconciliation">
+    <section name="gaps" title="Limitations of Push-Only ActivityPub">
+      <![CDATA[
+ActivityPub excels at notifying *followers* of *new* activities, but leaves major gaps for modern Fediverse UX:
+
+- **Unfollowed profiles:** Opening `@user@misskey.io` yields no historical timeline, follower graph, or deletion updates unless the remote host pushes to a follower on your server.
+- **Rich profile and note metadata:** Misskey carries avatar decorations, role badges, custom emoji shortcodes, `isCat` ears, reaction maps with remote emoji URLs, and per-image sensitivity flags that are frequently flattened or dropped in vanilla AP bridges.
+- **Stale deletes &amp; edits:** Unfollowed cached posts and live-timeline snapshots linger forever when remote authors delete them.
+- **Hidden graphs:** Some instances hide follower/following lists while exposing partial inverted relationships from other actors.
+      ]]>
+    </section>
+    <section name="hybrid_approach" title="Nodus Hybrid Federation Strategy">
+      <![CDATA[
+Nodus bridges these gaps in three polite, layered stages before graduating consenting peers to **Nodus Sync Protocol v1**:
+
+```mermaid
+flowchart LR
+  AP["ActivityPub Push (Inbox/Outbox)"] --> Hybrid["Nodus Hybrid Ingest"]
+  Misskey["Misskey Native API + Live WS"] --> Hybrid
+  Reconcile["Outbox Window &amp; Thread 404/410 Reconcile"] --> Hybrid
+  Hybrid --> Store["Canonical Postgres Store"]
+  Store --> NSP["Nodus Sync Protocol v1 (nodus.sync.v1)"]
+```
+
+- **First-page synchronous fetch (10 items):** Cold profile/graph loads fetch only `10` items synchronously (`SYNC_MAX_ITEMS = 10`, `MISSKEY_SYNC_LIMIT = 10`) so pages paint quickly without flooding peers.
+- **Misskey native graph backfill:** Prefers `POST /api/users/{followers,following}` (100 full user records per page, `untilId` pagination) and falls back to ActivityPub `OrderedCollection`. Never diff-stops until `account_graph_backfill.completed_at IS NOT NULL`.
+- **Single-WebSocket live remote timeline:** Subscribes lazily to a remote Misskey server's live timeline on one shared WebSocket while at least one viewer is active, handling `noteUpdated/deleted` and `channel/noteDeleted` frames and broadcasting SSE `event: delete`.
+- **Delete reconciliation for unfollowed authors:** Complete outbox pages reconcile missing notes inside the page window (60s grace on page 1; 2+ dated notes on older pages), and focal thread fetches delete cached remote notes on HTTP `404`/`410`/`Tombstone` (leaving `401`/`403` and timeouts untouched).
+      ]]>
+    </section>
+    <section name="politeness" title="Polite Remote Host Budgets">
+      <![CDATA[
+Background walks are serialized per remote host: maximum **1 active graph walk per host**, `1.2s` delay between pages, `30` pages per burst, and `2` concurrent ActivityPub actor fetches with `250ms` spacing. HTTP `429`/`503` responses trigger host-level cooldowns honoring `Retry-After` clamped to `30s..=900s`.
+      ]]>
+    </section>
+  </description>
+  <invariant id="INV-FED-01" severity="must" title="Per-Host Backfill Politeness">
+    Background remote graph walks must serialize to at most 1 active walk per host, delay 1.2s between pages, and honor 429/503 Retry-After cooldowns clamped to 30s..=900s.
+  </invariant>
+  <invariant id="INV-FED-02" severity="must" title="No Premature Graph Diff-Stop">
+    Remote follower/following backfill must not diff-stop on overlapping pages until `account_graph_backfill.completed_at IS NOT NULL`.
+  </invariant>
+</doc>

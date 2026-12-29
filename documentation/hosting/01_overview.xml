@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="hosting_overview" title="Hosting Overview" part="design">
+  <description
+    summary="Supported Nodus deployment topologies, required dependencies, and hardware sizing">
+    <section name="topologies" title="Choosing a Deployment Topology">
+      <![CDATA[
+Nodus supports three deployment shapes running the exact same Rust binaries and database schema:
+
+- **Nodus AIO (`ghcr.io/nodus-social/nodus-aio`):** Nextcloud-AIO-style master container that runs a local setup wizard and manages sibling role containers over the Docker socket. Best for single-host self-hosting.
+- **Multi-role Docker Compose / Kubernetes:** Run each of the 10 published `nodus-backend-*` role images plus `nodus-web` independently. Best for production scale, rolling restarts, and isolated resource limits.
+- **Umbrella binary (`nodus <role>` / systemd):** A single compiled binary starting any role (`api`, `media-worker`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`, or `aio`).
+      ]]>
+    </section>
+    <section name="dependencies" title="External Dependencies">
+      <![CDATA[
+Every Nodus instance requires **PostgreSQL 15+** (with `pgvector` when running `nodus-recommender`). Optional companions unlock caching, translation, and HTTP/3 ingress:
+
+```mermaid
+flowchart LR
+  Edge["Caddy HTTP/3 Edge"] --> Api["nodus-api :3000"]
+  Edge --> Web["nodus-web-server :8080"]
+  Edge --> SyncP["nodus-sync-provider :3010"]
+  Api --> Pg["PostgreSQL 15+"]
+  SyncP --> Pg
+  SyncL["nodus-sync-listener"] --> Pg
+  Api --> Valkey["Valkey (optional)"]
+  Api --> Translate["LibreTranslate (optional)"]
+```
+      ]]>
+    </section>
+  </description>
+  <table-spec name="dependency_matrix" title="Core and Optional Runtime Dependencies">
+    <columns>
+      <col title="Component" />
+      <col title="Required" />
+      <col title="Purpose" />
+    </columns>
+    <row>
+      <cell>PostgreSQL 15+ (`pg_trgm`, `citext`, optional `pgvector`)</cell>
+      <cell>Yes</cell>
+      <cell>Authoritative state, migrations `0001`–`0097`, SQL timelines, sync logs, and queues.</cell>
+    </row>
+    <row>
+      <cell>Caddy (or TLS reverse proxy with HTTP/3)</cell>
+      <cell>Recommended</cell>
+      <cell>Terminates TLS, advertises `Alt-Svc: h3=":443"`, and routes `/api`, `/federation/sync/`, and SSR.</cell>
+    </row>
+    <row>
+      <cell>Valkey / Redis</cell>
+      <cell>Optional</cell>
+      <cell>Multi-replica home timeline shard caching and cache invalidation fan-out.</cell>
+    </row>
+    <row>
+      <cell>LibreTranslate</cell>
+      <cell>Optional</cell>
+      <cell>Piece-preserving post translation backed by a prunable Postgres cache (`0087_translations.sql`).</cell>
+    </row>
+  </table-spec>
+</doc>

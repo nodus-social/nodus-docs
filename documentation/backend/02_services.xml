@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="backend_services" title="Service Crates &amp; NSP Services" part="design">
+  <description
+    summary="Shared runtime, gRPC control/propagation, sync-provider multiplexer, and sync-listener supervisor">
+    <section name="runtime_pattern" title="Library-Plus-Thin-Binary Pattern">
+      <![CDATA[
+Each deployed role keeps a thin binary wrapper under `services/<role>/src/main.rs` calling a shared `run()` / `plan()` function so `services/nodus` (the umbrella binary) starts the exact same execution path without drift. `crates/runtime` unifies logging, Postgres preparation, telemetry/gRPC control listeners, and graceful shutdown.
+      ]]>
+    </section>
+    <section name="sync_services" title="sync-provider &amp; sync-listener Architecture">
+      <![CDATA[
+- **`services/sync-provider` (`0.0.0.0:3010`):** Verifies peer HTTP Signatures (`auth.rs`), enforces `instance_block` / `domain_pause` and `full_sync_policy` (`allowlist` default), consumes Postgres `LISTEN nodus_sync_events` (with 1s poll fallback), groups dirty `interactions` globally inside `3000ms`, and fans out each serialized `Arc<str>` event over a topic-indexed `SyncHub` to SSE and WebSocket streams.
+- **`services/sync-listener` (gRPC `Control`):** Seeds optional `NODUS_SYNC_PEERS` into `sync_subscription`, discovers peer manifests, renews leases at 50% TTL, runs cold-start `snapshot` bootstrap for `instance_public`, tails SSE/WS with `GapTracker` and local write batching (`50` events or `250ms`), and executes Level 1 SHA-256 reconciliation on `410 cursor_expired` or periodic audits.
+      ]]>
+    </section>
+  </description>
+</doc>

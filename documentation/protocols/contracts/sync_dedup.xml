@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<protocol name="nodus_sync_dedup_contract" title="NSP v1 Dedup Contract" part="protocol"
+  version="1">
+  <description summary="Level 1 stateless eventless reconciliation and targeted fetch endpoints" />
+  <import tree="shared" alias="shared" />
+
+  <interface name="nodus_sync_dedup" kind="http" crate="nodus-sync-provider" version="1">
+    <description
+      summary="Authenticated Level 1 reconciliation endpoints requiring no lease or event log" />
+    <request name="reconcile_check" method="POST" path="/federation/sync/v1/reconcile/check"
+      returns="json" errors="sync_error_body"
+      summary="1-RTT version-vector check classifying items as unchanged, changed, deleted, or missing">
+      <arg name="items" type="array" element="inventory_entry"
+        summary="Peer items with last-seen versions" />
+    </request>
+    <request name="reconcile_buckets" method="POST" path="/federation/sync/v1/reconcile/buckets"
+      returns="json" errors="sync_error_body"
+      summary="Return deterministic SHA-256 digests for non-empty buckets within scope and filter">
+      <arg name="scope" type="ref" ref="sync_scope" summary="Target public scope" />
+      <arg name="filter" type="ref" ref="sync_filter" summary="Origin or watch filter" />
+      <arg name="bucket_count" type="uint" optional="true"
+        summary="Bucket count (default 256, max 4096)" />
+    </request>
+    <request name="reconcile_inventory" method="POST" path="/federation/sync/v1/reconcile/inventory"
+      returns="json" errors="sync_error_body"
+      summary="Return lightweight (entity_kind, entity_uri, version) entries for mismatched buckets only">
+      <arg name="scope" type="ref" ref="sync_scope" summary="Target public scope" />
+      <arg name="filter" type="ref" ref="sync_filter" summary="Origin or watch filter" />
+      <arg name="bucket_count" type="uint" summary="Bucket count agreed in reconcile_buckets" />
+      <arg name="buckets" type="array" element="uint" summary="Mismatched bucket indices" />
+    </request>
+    <request name="fetch_entities" method="POST" path="/federation/sync/v1/fetch"
+      returns="json" errors="sync_error_body"
+      summary="Hydrate only missing or outdated public entities and tombstones">
+      <arg name="items" type="array" element="fetch_item_ref"
+        summary="Entity references to hydrate" />
+    </request>
+  </interface>
+</protocol>

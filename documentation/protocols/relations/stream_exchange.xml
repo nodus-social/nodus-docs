@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<protocol name="nodus_sync_stream_rules" title="Streaming &amp; Lease Rules" part="relation">
+  <description
+    summary="Lease lifecycle, prev_to_seq continuity, 410 recovery, and AP suppression pairing rules">
+    <section name="stream_rules" title="Continuity &amp; AP Deduplication">
+      <![CDATA[
+Every `stream_batch` carries the peer's previous `to_seq` as `prev_to_seq`. When `prev_to_seq > last_applied_seq`, the subscriber buffers incoming batches in a bounded ring and executes `pull_delta` before draining contiguously. On HTTP `410 cursor_expired`, the subscriber runs `nodus_sync_dedup.reconcile_buckets` -> `reconcile_inventory` -> `fetch_entities`, then resumes `pull_delta` from `reconcile_seq`.
+
+Revoking a lease via `delete_lease` or allowing `expires_at` to elapse immediately restores standard outbound ActivityPub delivery for the peer.
+      ]]>
+    </section>
+  </description>
+  <exchange name="create_lease_ex" request="nodus_sync_stream.create_lease"
+    answer="sync_lease sync_error_body" ordering="per_peer" idempotent="false">
+    <description summary="Enforces full_sync_policy allowlist and max_active_leases_per_peer." />
+  </exchange>
+  <exchange name="delta_ex" request="nodus_sync_stream.pull_delta"
+    answer="delta_event sync_error_body" ordering="per_lease_seq" idempotent="true">
+    <description
+      summary="Returns coalesced mutations by default; emits 410 cursor_expired when after_seq &lt; log_floor_seq." />
+  </exchange>
+  <exchange name="stream_ex" request="nodus_sync_stream.open_stream"
+    answer="nodus_sync_stream.stream_batch nodus_sync_stream.stream_gap nodus_sync_stream.stream_heartbeat"
+    ordering="per_lease_seq" idempotent="true">
+    <description
+      summary="Instant serialize-once multiplexed delivery over SSE or WebSocket upgrade." />
+  </exchange>
+  <exchange name="snapshot_ex" request="nodus_sync_stream.pull_snapshot"
+    answer="sync_error_body" ordering="snapshot_anchored" idempotent="true">
+    <description
+      summary="Captures snapshot_seq on page 1 and echoes it through all remaining scopes." />
+  </exchange>
+</protocol>

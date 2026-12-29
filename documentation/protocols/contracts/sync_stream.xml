@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<protocol name="nodus_sync_stream_contract" title="NSP v1 Stream Contract" part="protocol"
+  version="1">
+  <description
+    summary="Level 2 leases, coalesced delta catch-up, cold-start snapshot, and live SSE/WS stream" />
+  <import tree="shared" alias="shared" />
+
+  <interface name="nodus_sync_stream" kind="stream" crate="nodus-sync-provider" version="1">
+    <description
+      summary="Authenticated Level 2 endpoints backed by sync_lease and the 7-day sync_event log" />
+    <request name="create_lease" method="POST" path="/federation/sync/v1/leases"
+      returns="sync_lease" errors="sync_error_body"
+      summary="Open a scoped subscription lease with optional suppress_ap_push">
+      <arg name="requested_scopes" type="array" element="sync_scope"
+        summary="Requested public scopes" />
+      <arg name="filter" type="ref" ref="sync_filter" summary="Watch or instance_public filter" />
+      <arg name="requested_ttl_secs" type="uint64" optional="true" summary="Desired lease TTL" />
+      <arg name="suppress_ap_push" type="bool"
+        summary="Suppress redundant public AP pushes while active" />
+    </request>
+    <request name="get_lease" method="GET" path="/federation/sync/v1/leases/{lease_id}"
+      returns="sync_lease" errors="sync_error_body"
+      summary="Read an owned lease and its current cursor watermark">
+      <arg name="lease_id" type="string" summary="Target lease identifier" />
+    </request>
+    <request name="patch_lease" method="PATCH" path="/federation/sync/v1/leases/{lease_id}"
+      returns="sync_lease" errors="sync_error_body"
+      summary="Renew TTL or update scopes, filter, or AP suppression in place">
+      <arg name="lease_id" type="string" summary="Target lease identifier" />
+      <arg name="filter" type="ref" ref="sync_filter" optional="true" summary="Updated filter" />
+      <arg name="requested_ttl_secs" type="uint64" optional="true" summary="Extended TTL" />
+    </request>
+    <request name="delete_lease" method="DELETE" path="/federation/sync/v1/leases/{lease_id}"
+      errors="sync_error_body"
+      summary="Revoke an active lease and resume standard ActivityPub pushes">
+      <arg name="lease_id" type="string" summary="Target lease identifier" />
+    </request>
+    <request name="pull_delta" method="POST" path="/federation/sync/v1/delta"
+      returns="json" errors="sync_error_body"
+      summary="Fetch a bounded, optionally coalesced historical event range">
+      <arg name="lease_id" type="string" summary="Owned active lease" />
+      <arg name="after_seq" type="uint64" summary="Exclusive starting sequence" />
+      <arg name="up_to_seq" type="uint64" optional="true"
+        summary="Inclusive upper sequence bound" />
+      <arg name="coalesce" type="bool"
+        summary="Collapse redundant upserts/counters (default true)" />
+    </request>
+    <request name="open_stream" method="GET" path="/federation/sync/v1/stream"
+      errors="sync_error_body"
+      summary="Open live SSE or WebSocket upgrade stream anchored at after_seq or Last-Event-ID">
+      <arg name="lease_id" type="string" summary="Owned active lease" />
+      <arg name="after_seq" type="uint64" optional="true" summary="Resume cursor" />
+    </request>
+    <request name="pull_snapshot" method="POST" path="/federation/sync/v1/snapshot"
+      returns="json" errors="sync_error_body"
+      summary="Paginate public-only baseline state anchored at snapshot_seq">
+      <arg name="lease_id" type="string" summary="Owned active lease" />
+      <arg name="scope" type="ref" ref="sync_scope" summary="Target public scope" />
+      <arg name="snapshot_seq" type="uint64" optional="true"
+        summary="Anchor captured from first page" />
+    </request>
+    <event name="stream_batch"
+      summary="Live delta_batch SSE/WS frame carrying pre-serialized event JSON">
+      <arg name="batch" type="ref" ref="delta_batch" summary="Continuity-chained live batch" />
+    </event>
+    <event name="stream_gap" summary="Provider overflow notice instructing pull_delta or reconcile">
+      <arg name="action" type="ref" ref="gap_action" summary="Recommended recovery action" />
+      <arg name="missed_from_seq" type="uint64" summary="First dropped sequence" />
+      <arg name="missed_to_seq" type="uint64" summary="Last dropped sequence" />
+    </event>
+    <event name="stream_heartbeat" summary="15s keep-alive carrying head_seq for drift detection">
+      <arg name="head_seq" type="uint64" summary="Current provider log head" />
+      <arg name="ts" type="timestamp" summary="Server UTC timestamp" />
+    </event>
+  </interface>
+</protocol>

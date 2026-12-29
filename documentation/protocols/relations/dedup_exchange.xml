@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<protocol name="nodus_sync_dedup_rules" title="Dedup Reconciliation Rules" part="relation">
+  <description summary="Two-phase SHA-256 reconciliation and targeted fetch pairing rules">
+    <section name="dedup_flow" title="Avoiding Unchanged Refetches">
+      <![CDATA[
+Subscribers compare sparse non-empty `bucket_digest` summaries first, query `inventory_entry` lists only for mismatched bucket indices, tombstone locally held URIs absent from the remote bucket inventory, and fetch full payloads solely for missing or strictly newer versions (`remote.version > local.version`).
+      ]]>
+    </section>
+  </description>
+  <exchange name="check_ex" request="nodus_sync_dedup.reconcile_check" answer="sync_error_body"
+    ordering="stateless" idempotent="true">
+    <description summary="Single-RTT check suitable for lightweight caches and periodic polls." />
+  </exchange>
+  <exchange name="buckets_ex" request="nodus_sync_dedup.reconcile_buckets" answer="sync_error_body"
+    ordering="stateless" idempotent="true">
+    <description
+      summary="Deterministic SHA-256 bucket digests sorted by entity_uri so scan order never affects equality." />
+  </exchange>
+  <exchange name="inventory_ex" request="nodus_sync_dedup.reconcile_inventory"
+    answer="sync_error_body"
+    ordering="stateless" idempotent="true">
+    <description
+      summary="Issued only for bucket indices whose count or digest differed from local state." />
+  </exchange>
+  <exchange name="fetch_ex" request="nodus_sync_dedup.fetch_entities" answer="fetch_entity"
+    ordering="stateless" idempotent="true">
+    <description
+      summary="Chunked to provider max_fetch_items; returns tombstoned stubs for deleted URIs." />
+  </exchange>
+</protocol>

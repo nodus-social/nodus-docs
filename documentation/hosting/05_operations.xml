@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="hosting_operations" title="Operations, Upgrades &amp; Maintenance" part="design">
+  <description summary="Migrations, atomic SSR swaps, disk hygiene, pruning, and health checks">
+    <section name="upgrades" title="Safe Rollouts &amp; Migrations">
+      <![CDATA[
+Database migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`) are forward-only and run transactionally at startup (or via `--migrate-only`). Always follow two operational rules on tight hosts:
+
+- Prune unused Docker images (`docker image prune -f`) before and after pulling new role tags.
+- Stream `nodus-web-server` and `/srv/nodus` out of the `nodus-web` image without unpacking onto a small backend root disk, swap atomically while keeping a timestamped backup of `/usr/local/bin/nodus-server`, restart `nodus-ssr.service`, and verify `systemctl is-active nodus-ssr.service` plus clean `journalctl`.
+      ]]>
+    </section>
+    <section name="health_and_control" title="Health Endpoints &amp; Control Triggers">
+      <![CDATA[
+Every HTTP role exposes `/healthz` (process liveness) and `/readyz` (Postgres reachable and `_sqlx_migrations` at head with zero failed rows). Background workers (`scan`, `prune`, `calc`, `sync-listener`) expose an optional gRPC `Control` listener on `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` so operators can trigger immediate passes (for `sync-listener`: `""`, `"sync"`, or `"reconcile"`).
+      ]]>
+    </section>
+    <section name="retention" title="Automated Retention &amp; Compaction">
+      <![CDATA[
+`nodus-prune` runs hourly to remove expired media orphans (24h grace), purge account tombstones, prune stale 7-day link previews, drop unreferenced cached remote statuses older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`, never touching followed authors or local interactions), and compact NSP `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` while atomically advancing `sync_meta.log_floor_seq`.
+      ]]>
+    </section>
+  </description>
+  <invariant id="INV-HOST-03" severity="must" title="Forward-Only Readiness Gate">
+    `/readyz` returns HTTP 503 whenever Postgres is unreachable or `_sqlx_migrations` has any unapplied or failed row.
+  </invariant>
+</doc>

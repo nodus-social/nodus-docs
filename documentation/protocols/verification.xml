@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="protocols_verification" title="Invariant Verification Matrix" part="design">
+  <description
+    summary="Master verification checklist covering 100% of INV-* invariants declared across all four Nodus documentation books">
+    <section name="coverage" title="How Coverage Is Enforced">
+      <![CDATA[
+The `deno task build` validator verifies that every `<invariant id="INV-...">` declared anywhere under `documentation/` appears in this matrix. Removing or renaming an invariant without documenting its verification breaks CI.
+      ]]>
+    </section>
+  </description>
+  <table-spec name="invariant_matrix" title="All Verified Nodus Invariants">
+    <columns>
+      <col title="ID" />
+      <col title="Book" />
+      <col title="Enforcement / Verification Method" />
+    </columns>
+    <row>
+      <cell>`INV-HOST-01`</cell>
+      <cell>Hosting</cell>
+      <cell>`nodus-aio` quickstart binds `127.0.0.1:8080`; never publishes Docker socket port externally.</cell>
+    </row>
+    <row>
+      <cell>`INV-HOST-02`</cell>
+      <cell>Hosting</cell>
+      <cell>Auth IP extraction in `nodus-auth` reads proxy headers only for `NODUS_TRUSTED_PROXIES`.</cell>
+    </row>
+    <row>
+      <cell>`INV-HOST-03`</cell>
+      <cell>Hosting</cell>
+      <cell>`Store::ready()` checks `SELECT 1` and `_sqlx_migrations` pending/failed counts.</cell>
+    </row>
+    <row>
+      <cell>`INV-AP-01`</cell>
+      <cell>Protocols</cell>
+      <cell>`nodus-server-federation::prepare` unit tests (`prepare_rejects_missing_signed_digest_before_key_lookup`, tampered body).</cell>
+    </row>
+    <row>
+      <cell>`INV-AP-02`</cell>
+      <cell>Protocols</cell>
+      <cell>`nodus-server-store::delivery::tests::ap_scope_mapping_only_suppresses_public_content_activities`.</cell>
+    </row>
+    <row>
+      <cell>`INV-FED-01`</cell>
+      <cell>Protocols</cell>
+      <cell>`backfill/graph.rs` per-host serialization and `sync-listener::client::tests::retry_after_is_clamped_to_polite_bounds`.</cell>
+    </row>
+    <row>
+      <cell>`INV-FED-02`</cell>
+      <cell>Protocols</cell>
+      <cell>`account_graph_backfill.completed_at IS NOT NULL` check before any diff-stop.</cell>
+    </row>
+    <row>
+      <cell>`INV-SYNC-01`</cell>
+      <cell>Protocols</cell>
+      <cell>`crates/store/src/sync.rs` SQL predicates (`visibility = 'public'`, `deleted_at IS NULL`, public groups) and `sync_emit.rs` guards.</cell>
+    </row>
+    <row>
+      <cell>`INV-SYNC-02`</cell>
+      <cell>Protocols</cell>
+      <cell>`nodus-sync-protocol::types::tests::filter_respects_origin_only_and_watch_lists` and `sync-provider` allowlist test.</cell>
+    </row>
+    <row>
+      <cell>`INV-SYNC-03`</cell>
+      <cell>Protocols</cell>
+      <cell>`store::sync::compact_expired` single-transaction `GREATEST(log_floor_seq, cutoff_seq)` update.</cell>
+    </row>
+    <row>
+      <cell>`INV-BE-01`</cell>
+      <cell>Backend</cell>
+      <cell>Workspace CI enforces `cargo fmt --check`, `cargo clippy -- -D warnings`, and edition 2021 compatibility on `nodus-backend`.</cell>
+    </row>
+    <row>
+      <cell>`INV-BE-02`</cell>
+      <cell>Backend</cell>
+      <cell>All SQL lives inside `crates/store`; handlers call typed store functions.</cell>
+    </row>
+    <row>
+      <cell>`INV-SDK-01`</cell>
+      <cell>Frontend &amp; SDK</cell>
+      <cell>`nodus-web` depends only on `nodus-protocol` (zero `nodus-mastodon` references).</cell>
+    </row>
+    <row>
+      <cell>`INV-WEB-01`</cell>
+      <cell>Frontend &amp; SDK</cell>
+      <cell>Core-first SSR `#nodus-page` adoption and `prefetch.rs` 0 ms cache-hit route commits without passive loading banners.</cell>
+    </row>
+    <row>
+      <cell>`INV-WEB-02`</cell>
+      <cell>Frontend &amp; SDK</cell>
+      <cell>`cargo test -p nodus-ui` a11y, button, typography, blurhash, and sensitive-overlay guard tests.</cell>
+    </row>
+  </table-spec>
+</doc>

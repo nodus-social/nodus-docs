@@ -1,0 +1,51 @@
+{
+  "name": "@nodus/docs",
+  "version": "0.1.0",
+  "exports": {
+    "./parser": "./scripts/protocol/load.ts",
+    "./ir": "./scripts/protocol/ir.ts",
+    "./validator": "./scripts/protocol/validate.ts",
+    "./emitters/docs": "./scripts/emit/docs.tsx",
+    "./pipeline": "./scripts/main.ts"
+  },
+  "tasks": {
+    "build": "deno run --allow-read --allow-write --allow-run --allow-env --allow-sys scripts/cli.ts",
+    "check": "deno run --allow-read --allow-write --allow-run --allow-env --allow-sys scripts/cli.ts --check",
+    "test": "deno test --allow-read --allow-write",
+    "fmt": "deno fmt",
+    "fmt:check": "deno fmt --check",
+    "lint": "deno lint",
+    "typecheck": "deno check scripts/cli.ts scripts/main.ts tests/",
+    "ci": "deno task fmt:check && deno task lint && deno task typecheck && deno task test && deno task check"
+  },
+  "fmt": {
+    "lineWidth": 100,
+    "indentWidth": 2,
+    "semiColons": true,
+    "exclude": [
+      "build/generated",
+      "documentation/PLAN.md"
+    ]
+  },
+  "lint": {
+    "exclude": [
+      "build/generated",
+      "documentation/PLAN.md"
+    ]
+  },
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "preact"
+  },
+  "imports": {
+    "@tailwindcss/cli": "npm:@tailwindcss/cli@^4.3.3",
+    "tailwindcss": "npm:tailwindcss@^4.3.3",
+    "preact": "npm:preact@^10.26.0",
+    "preact/jsx-runtime": "npm:preact@^10.26.0/jsx-runtime",
+    "preact-render-to-string": "npm:preact-render-to-string@^6.5.13"
+  },
+  "nodeModulesDir": "auto"
+}

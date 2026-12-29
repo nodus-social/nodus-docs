@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="frontend_provided_apis" title="Provided HTTP, SSE &amp; WS APIs" part="design">
+  <description
+    summary="Canonical Nodus API extensions, Mastodon v1/v2 and Misskey compatibility layers, and OpenAPI aggregation">
+    <section name="surface_layers" title="Three API Surfaces on One Server">
+      <![CDATA[
+`nodus-api` exposes three coordinated client API layers backed by the same Postgres store:
+
+- **Canonical Nodus API:** Capability discovery (`/api/v1/meta`), SQL-backed profile filtering/sorting, reactions (`/api/v1/statuses/:id/reaction`), groups (`/api/v1/groups/*`), libraries (`/api/v1/libraries/*`), remote live timeline streams, and translation.
+- **Mastodon v1/v2 Compatibility:** Standard OAuth, accounts, statuses, timelines, notifications, conversations, lists, bookmarks, favourites, polls, filters, and `/api/v1/streaming`.
+- **Misskey Compatibility:** Selected Misskey endpoints and rich profile fields (avatar decorations, roles/badges, `isCat`, custom emoji reactions).
+      ]]>
+    </section>
+  </description>
+  <table-spec name="key_endpoints" title="Key Nodus &amp; Enhanced Client Endpoints">
+    <columns>
+      <col title="Endpoint" />
+      <col title="Notes" />
+    </columns>
+    <row>
+      <cell>`GET /api/v1/meta`</cell>
+      <cell>Server capability advertisement read by `nodus-sdk` clients before enabling optional UI doors.</cell>
+    </row>
+    <row>
+      <cell>`GET /api/v1/accounts/:id/statuses`</cell>
+      <cell>SQL-backed `only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` (`newest`/`oldest`/`liked`/`boosted`), and `offset:` cursors.</cell>
+    </row>
+    <row>
+      <cell>`GET /api/v1/accounts/:id/{followers,following}`</cell>
+      <cell>SQL-backed `q`, `filter` (`all`/`mutuals`/`follows_you`/`you_follow`/`local`/`remote`), `sort`, `offset:` cursors, plus `x-nodus-backfill: pending` header.</cell>
+    </row>
+    <row>
+      <cell>`PUT/DELETE /api/v1/statuses/:id/reaction`</cell>
+      <cell>Unicode and custom emoji reactions (preserving remote reaction emoji URLs).</cell>
+    </row>
+    <row>
+      <cell>`GET /api/v1/streaming`</cell>
+      <cell>Live SSE/WS updates (`update`, `notification`, `conversation`, `delete`, `filters_changed`).</cell>
+    </row>
+    <row>
+      <cell>`GET /.well-known/nodus-sync`</cell>
+      <cell>NSP v1 discovery manifest served by `nodus-sync-provider`.</cell>
+    </row>
+  </table-spec>
+</doc>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="backend_federation_media" title="Backfill, Media, Auth &amp; Recommender" part="design">
+  <description
+    summary="Remote backfill pipelines, Misskey live streaming, ffmpeg/blurhash media, OAuth/OIDC, translation, and pgvector recommendations">
+    <section name="backfill" title="Backfill &amp; Live Remote Streaming">
+      <![CDATA[
+- **`crates/api/src/backfill/graph.rs`:** Misskey-native `POST /api/users/{followers,following}` with ActivityPub `OrderedCollection` fallback; resolves local-domain users via `accounts::by_handle(pool, username, None)` instead of `upsert_remote`; emits `x-nodus-backfill: pending` while active.
+- **`crates/api/src/backfill/outbox/` &amp; `thread/`:** Reconciles complete outbox windows for unfollowed deletions and cleans cached remote focal notes on `404`/`410`/`Tombstone`.
+- **`crates/api/src/remote_stream.rs`:** Maintains one shared WebSocket per active remote Misskey server, forwarding `noteUpdated/deleted` and `channel/noteDeleted` as SSE `event: delete`.
+      ]]>
+    </section>
+    <section name="media_auth_translate" title="Media, Auth &amp; Translation">
+      <![CDATA[
+- **Media (`crates/media`):** Uses `ffmpeg`/`ffprobe` in `api` and `media` role images to generate variants, extract natural dimensions, and compute blurhash placeholders (including video thumbnails).
+- **Auth (`crates/auth`):** Built-in OAuth 2.1 + optional custom OIDC, invitations/approvals, and session IP security (`crates/auth/src/security.rs`).
+- **Translation:** Tokenizes HTML into translatable pieces, batches `format: "text"` calls with alternatives to LibreTranslate (preserving links, mentions, and custom emoji), and caches results in Postgres (`0087_translations.sql`).
+      ]]>
+    </section>
+    <section name="recommender" title="Recommender Engine (nodus-recommender)">
+      <![CDATA[
+The sibling `recommender/` workspace (`feeds`, `calculator`, `store`, `cache`, `net`) computes pgvector similarity and ranking signals asynchronously via `nodus-calc` and serves browse/feed responses via `nodus-feed`. Recommendations strictly exclude private, direct, and suspended content.
+      ]]>
+    </section>
+  </description>
+</doc>

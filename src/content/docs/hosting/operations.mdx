@@ -1,0 +1,24 @@
+---
+title: Operations & Upgrades
+description: Forward-only migrations, atomic SSR swaps, disk hygiene, health endpoints, and automated retention.
+---
+
+## Safe Rollouts & Migrations
+
+Database migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`) are forward-only and run transactionally at startup (or explicitly via `--migrate-only`).
+
+- Prune unused Docker images (`docker image prune -f`) before and after pulling new role tags on tight root disks.
+- When deploying `nodus-web` to a separate SSR host, stream `/usr/local/bin/nodus-web-server` and `/srv/nodus` via `docker cp` without unpacking onto a small backend `/` disk, keep a timestamped backup of `/usr/local/bin/nodus-server`, atomically swap, restart `nodus-ssr.service`, and verify `systemctl is-active nodus-ssr.service`.
+
+## Health Endpoints & Control Triggers
+
+Every HTTP role exposes:
+
+- `GET /healthz` — process liveness.
+- `GET /readyz` — returns `503` whenever Postgres is unreachable or `_sqlx_migrations` has any unapplied or failed row (`INV-HOST-03`).
+
+Background workers (`scan`, `prune`, `calc`, `sync-listener`) expose an optional gRPC `Control` listener on `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` to trigger immediate passes (for `sync-listener`: `""`, `"sync"`, or `"reconcile"`).
+
+## Automated Retention (`nodus-prune`)
+
+`nodus-prune` runs hourly to remove expired media orphans (24 h grace), purge account tombstones, prune stale 7-day link previews, drop unreferenced cached remote statuses older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`, never touching followed authors or local interactions), and compact NSP `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` while atomically advancing `sync_meta.log_floor_seq`.

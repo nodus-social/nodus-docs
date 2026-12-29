@@ -1,0 +1,19 @@
+---
+title: ActivityPub Baseline
+description: Discovery, HTTP Signatures, authorized fetch, addressing, delivery queue, polls, quotes, and account moves.
+---
+
+## Discovery & NodeInfo 2.0
+
+- **WebFinger** (`GET /.well-known/webfinger?resource=acct:user@host`): maps handles (including `instance.actor@host`) to canonical ActivityPub actor URIs.
+- **NodeInfo 2.0** (`GET /.well-known/nodeinfo` → `/nodeinfo/2.0`): advertises `protocols: ["activitypub"]`, instance usage totals, and `metadata.nodus.sync` pointing peers to `/.well-known/nodus-sync`.
+
+## HTTP Signatures & Authorized Fetch
+
+All inbound inbox `POST` deliveries require draft-cavage `rsa-sha256` HTTP Signatures covering `(request-target)`, `host`, `date`, and constant-time verified `SHA-256` `digest` (`INV-AP-01`). When verification fails against a cached peer key, Nodus re-fetches the peer's actor document once to adopt rotated keys before rejecting.
+
+When `NODUS_AUTHORIZED_FETCH=true`, reads of `/actor`, `/users/*`, `/objects/*`, and `/statuses/*` require a local bearer session or signed remote fetch. Discovery (`/.well-known/*`, `/nodeinfo/*`), `/api/*`, `/media/*`, and `/federation/sync/` bypass that middleware because NSP endpoints enforce their own signatures.
+
+## Addressing, Delivery Queue & Account Moves
+
+Notes and `Question` polls map `to`/`cc` cleanly onto `public`, `unlisted`, `private`, and `direct`. Outbound deliveries persist in `federation_delivery` before network I/O, retry with exponential backoff (`30s` doubling to `1h`, max `8` attempts), and honor `remote_block`, `instance_block`, active `domain_pause`, and suspended actors. Control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and non-public posts always stay on ActivityPub (`INV-AP-02`).

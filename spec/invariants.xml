@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<doc name="nodus_invariants" title="Invariant Verification Matrix" part="design">
+  <description
+    summary="Canonical registry of all INV-* invariants across Hosting, Protocols, Backend, and Frontend/SDK" />
+
+  <invariant id="INV-HOST-01" book="Hosting" severity="must" title="Private AIO Control Port"
+    verify="nodus-aio binds 127.0.0.1:8080; Docker socket control plane is never published externally.">
+    The `nodus-aio` master UI and Docker socket control plane must stay bound to loopback or behind operator-authenticated ingress.
+  </invariant>
+  <invariant id="INV-HOST-02" book="Hosting" severity="must"
+    title="Trusted Proxy Client IP Extraction"
+    verify="nodus-auth reads forwarded client IP headers strictly from NODUS_TRUSTED_PROXIES.">
+    Forwarded client IP headers are only honored from addresses explicitly listed in `NODUS_TRUSTED_PROXIES`.
+  </invariant>
+  <invariant id="INV-HOST-03" book="Hosting" severity="must" title="Forward-Only Readiness Gate"
+    verify="Store::ready() checks SELECT 1 and zero pending/failed rows in _sqlx_migrations.">
+    `/readyz` returns HTTP 503 whenever Postgres is unreachable or `_sqlx_migrations` has any unapplied or failed row.
+  </invariant>
+  <invariant id="INV-AP-01" book="Protocols" severity="must"
+    title="Digest Before Signature Verification"
+    verify="nodus-server-federation::prepare unit tests verify digest check and clock skew before key lookup.">
+    Inbound inbox HTTP Signatures must verify body `SHA-256` digest in constant time and reject stale `Date` headers before performing key lookups or network fetches.
+  </invariant>
+  <invariant id="INV-AP-02" book="Protocols" severity="must"
+    title="Control Activities Stay on ActivityPub"
+    verify="nodus-server-store::delivery::tests::ap_scope_mapping_only_suppresses_public_content_activities.">
+    `Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`, and all non-public posts (DMs, followers-only) must never be suppressed from ActivityPub delivery.
+  </invariant>
+  <invariant id="INV-FED-01" book="Protocols" severity="must" title="Per-Host Backfill Politeness"
+    verify="backfill/graph.rs host serialization + sync-listener::client::tests::retry_after_is_clamped_to_polite_bounds.">
+    Background remote graph walks must serialize to at most 1 active walk per host, delay 1.2s between pages, and honor 429/503 Retry-After cooldowns clamped to 30s..=900s.
+  </invariant>
+  <invariant id="INV-FED-02" book="Protocols" severity="must" title="No Premature Graph Diff-Stop"
+    verify="account_graph_backfill.completed_at IS NOT NULL checked before any diff-stop.">
+    Remote follower/following backfill must not diff-stop on overlapping pages until `account_graph_backfill.completed_at IS NOT NULL`.
+  </invariant>
+  <invariant id="INV-SYNC-01" book="Protocols" severity="must" title="Public-Only Sync Surface"
+    verify="crates/store/src/sync.rs enforces visibility='public', deleted_at IS NULL, public groups; sync_emit.rs guards writes.">
+    Non-public statuses (unlisted, private, direct, private groups, private libraries) and moderation/notification state must never appear in `sync_event`, `/snapshot`, `/reconcile/*`, or `/fetch`.
+  </invariant>
+  <invariant id="INV-SYNC-02" book="Protocols" severity="must" title="Origin-Only Anti-Loop Default"
+    verify="nodus-sync-protocol::types::tests::filter_respects_origin_only_and_watch_lists + sync-provider allowlist test.">
+    `instance_public` leases default to `origin_only: true` and export only entities authored on the publisher domain unless an operator explicitly approves relay mode.
+  </invariant>
+  <invariant id="INV-SYNC-03" book="Protocols" severity="must"
+    title="Monotonic Log Floor Compaction"
+    verify="store::sync::compact_expired atomically updates GREATEST(log_floor_seq, cutoff_seq).">
+    Compacting expired `sync_event` rows must atomically advance `sync_meta.log_floor_seq` so `410 cursor_expired` responses remain exact.
+  </invariant>
+  <invariant id="INV-BE-01" book="Backend" severity="must" title="Edition 2021 and Zero Warnings"
+    verify="CI runs cargo fmt --check and cargo clippy --workspace --lib --bins -- -D warnings on nodus-backend.">
+    `nodus-backend` must compile cleanly on Rust edition 2021 with zero compiler or clippy warnings under `-D warnings`.
+  </invariant>
+  <invariant id="INV-BE-02" book="Backend" severity="must" title="API Never Names SQL Tables"
+    verify="All SQL queries and transactions live inside nodus-backend/crates/store.">
+    All SQL queries and schema transactions must remain encapsulated inside `nodus-backend/crates/store/`.
+  </invariant>
+  <invariant id="INV-SDK-01" book="Frontend &amp; SDK" severity="must"
+    title="Canonical nodus-protocol Consumption"
+    verify="nodus-web depends directly on nodus-protocol with zero direct nodus-mastodon references.">
+    `nodus-web` consumes `nodus-protocol` directly with zero direct `nodus-mastodon` references while preserving full Mastodon and Misskey compatibility through SDK adapters.
+  </invariant>
+  <invariant id="INV-WEB-01" book="Frontend &amp; SDK" severity="must"
+    title="No Passive Loading Banners"
+    verify="#nodus-page SSR islands + prefetch.rs 0 ms cache-hit commit with skeleton placeholders only on cold/backfill SSR.">
+    Routes must not introduce passive `"Loading thread…"`, `"Loading replies…"`, `"Loading older posts…"`, or `"Loading followers…"` transition banners; spinners belong strictly to explicit user actions.
+  </invariant>
+  <invariant id="INV-WEB-02" book="Frontend &amp; SDK" severity="must" title="nodus-ui Guard Suite"
+    verify="cargo test -p nodus-ui passes a11y, button, typography, blurhash, and sensitive-overlay guard tests.">
+    The daisyUI theme and `nodus-ui` accessibility, button, typography, blurhash, and sensitive-overlay guard tests (`cargo test -p nodus-ui`) must pass on every change.
+  </invariant>
+</doc>

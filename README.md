@@ -1,41 +1,38 @@
 # Nodus Documentation
 
-Compilable, specification-checked documentation for the **Nodus** ecosystem, built with Deno, XML,
-Preact, Tailwind v4, and deterministic inline SVG Mermaid diagrams (adapted from the `charterfall` /
-`CanvasVR-protocol` compiler pipeline).
+Hybrid documentation portal for **Nodus**:
 
-## Four Cleanly Separated Books
+- **Astro 7 + Starlight** (`src/content/docs/`) for clean, searchable Markdown/MDX across **5
+  focused books**, with compile-time inline SVG Mermaid diagrams (`plugins/remark-mermaid-svg.mjs`
+  reusing `scripts/diagrams/index.ts`).
+- **Strict XML Protocol Spec Compiler** (`spec/` + `scripts/spec/` under Deno 2) validating pure
+  wire contracts, exchange rules, and `INV-*` invariants — generating both Starlight reference pages
+  (`src/content/docs/protocols/reference/*.md`) and **`spec/generated/protocol.json`**, which is
+  embedded and verified by Rust conformance tests in `server-sdk/crates/sync-protocol` and
+  `nodus-backend/services/sync-provider`.
 
-| Book                        | Source directory              | Audience                                                                                                                                                                             |
-| --------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **1. Server Hosting**       | `documentation/hosting/`      | Operators & self-hosters (Nodus AIO, multi-role Docker, Caddy HTTP/3, env vars, ops)                                                                                                 |
-| **2. Protocols**            | `documentation/protocols/`    | ActivityPub baseline, Misskey hybrid federation, Nodus Sync Protocol v1 (`nodus.sync.v1`), pure wire contracts (`contracts/`), exchange rules (`relations/`), and `verification.xml` |
-| **3. Backend Development**  | `documentation/backend/`      | `nodus-backend` (Rust 2021), `nodus-server-sdk` (Rust 2024), storage migrations, services, backfill, media/auth/translation, and `nodus-recommender`                                 |
-| **4. Frontend, APIs & SDK** | `documentation/frontend-sdk/` | Provided HTTP/SSE/WS APIs, `nodus-sdk` client state machine, and `nodus-web` Leptos SSR/CSR                                                                                          |
+## The Five Books
+
+| Book                        | Path                             | Focus                                                                                                                                      |
+| --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1. About Nodus**          | `src/content/docs/overview/`     | What Nodus is, comparisons vs Mastodon/Misskey, features, approaches & design decisions                                                    |
+| **2. Server Hosting**       | `src/content/docs/hosting/`      | Nodus AIO, 10-role Docker Compose, Caddy HTTP/3 routing, env vars, operations                                                              |
+| **3. Protocols**            | `src/content/docs/protocols/`    | ActivityPub baseline, Misskey hybrid federation, Nodus Sync Protocol v1 (`nodus.sync.v1`), generated XML wire contracts & invariant matrix |
+| **4. Backend Development**  | `src/content/docs/backend/`      | `nodus-backend` (Rust 2021), `server-sdk` (Rust 2024), services, storage migrations, backfill, media/auth, recommender                     |
+| **5. Frontend, APIs & SDK** | `src/content/docs/frontend-sdk/` | HTTP/SSE/WS APIs, `nodus-sdk` state machine, 3rd-party client guide, `nodus-web` SSR/CSR, UI/a11y/mobile perf                              |
 
 ## Commands
 
-Requires Deno `2.x`:
+Requires Deno `2.x` and Node `24.x`:
 
 ```sh
-deno install --allow-scripts
-deno task build       # validate XML and generate build/generated/ + update documentation/PLAN.md
-deno task check       # verify build/generated/ matches documentation/ byte-for-byte
-deno task test        # run XML, diagram, validator, and full-pipeline tests
-deno task fmt         # format TypeScript and XML
-deno task lint        # lint TypeScript pipeline and tests
-deno task typecheck   # typecheck scripts and tests
-deno task ci          # fmt:check, lint, typecheck, test, check
+# 1. Validate XML spec, emit protocol.json + reference/*.md, sync into ../server-sdk
+deno task spec:build
+deno task spec:sync
+deno task ci
+
+# 2. Run / build the Astro Starlight portal
+npm install
+npm run dev
+npm run build
 ```
-
-## Authoring Rules
-
-- **`part="protocol"` stays pure.** Contract files under `documentation/protocols/contracts/` may
-  declare only `<enum>`, `<message>`, and `<interface>`. Prose `<section>`, `<exchange>`,
-  `<state-machine>`, `<formula>`, and `<invariant>` are rejected by the validator.
-- **`part="relation"` owns `<exchange>` pairings.** Only `documentation/protocols/relations/` may
-  declare `<exchange>`, verified against declared contract interfaces and calls.
-- **100% `INV-*` verification coverage.** Every `<invariant id="INV-...">` declared in any book must
-  be cited in `documentation/protocols/verification.xml`.
-- **Diagrams compile deterministically.** Fenced `` ```mermaid `` blocks compile at build time into
-  deterministic inline `<svg>` with integer coordinates.

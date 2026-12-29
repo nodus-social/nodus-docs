@@ -1,0 +1,24 @@
+---
+title: Storage & Migrations
+description: Single SQL seam inside crates/store, key migrations 0001–0097, and AP/NSP delivery deduplication.
+---
+
+All SQL statements and transactions live inside `nodus-backend/crates/store/` (`INV-BE-02`). API handlers call typed store functions rather than naming tables directly.
+
+## Notable Recent Migrations
+
+| Migration | Purpose |
+| --- | --- |
+| `0086_invites_and_oidc.sql` | Account invitations, approvals, and custom OIDC provider state. |
+| `0087_translations.sql` | Prunable Postgres cache for translated HTML pieces. |
+| `0088_session_security.sql` | Privacy-preserving session IP profile & suspicious-revocation risk analysis. |
+| `0089_account_graph_backfill.sql` | Persistent `(account_id, kind, next_cursor, completed_at)` cursor state. |
+| `0093_feed_groups.sql` | Public/private `feed_group` spaces and member roles. |
+| `0094_status_boost_graph.sql` | Native graph recording who boosted which status. |
+| `0095_account_avatar_decorations.sql` | Avatar decoration metadata on accounts. |
+| `0096_account_social_features.sql` | Roles/badges, `isCat`, and online status fields. |
+| `0097_nodus_sync_protocol.sql` | `sync_meta`, `sync_entity_version`, `sync_event`, `sync_lease`, `sync_subscription`, and `sync_remote_version`. |
+
+## Outbound Queue & AP Suppression
+
+`crates/store/src/delivery.rs` persists every outbound ActivityPub activity before network I/O. `ap_scope_for_activity` maps only **public** `Create`/`Update`/`Delete` activities to NSP scopes; control activities (`Follow`, `Accept`, `Reject`, `Block`, `Flag`, `Move`, `Undo`) and non-public posts always stay on ActivityPub. When `sync::suppressed_ap_hosts` finds an active `suppress_ap_push` lease covering that scope, redundant pushes to that host are skipped (fail-open on transient DB errors).

@@ -1,0 +1,29 @@
+---
+title: Workspace & Build Rules
+description: Multi-repo editions, dependency push order, strict clippy policy, and local test commands.
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+<Aside type="caution" title="INV-BE-01 — Rust Edition 2021 in nodus-backend">
+  `nodus-backend` is **Rust edition 2021**: do **not** use `let` chains (`if let ... && ...`). Always use nested `if let`.
+</Aside>
+
+## Dependency Push Order
+
+Always push **`sdk/` and `server-sdk/` before `recommender/`, `nodus-backend/`, and `web/`** because downstream CI workflows check out sibling `@main` refs.
+
+## Local Verification Commands
+
+Keep `#[cfg(test)] mod tests` at the **bottom** of every Rust source file (`clippy::items_after_test_module`). Never run `cargo test -p nodus-server-api` without `--lib` (integration tests require a live Postgres DB).
+
+```sh
+# server-sdk (includes protocol.json conformance tests)
+cargo fmt --all -- --check && \
+  RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings && \
+  cargo test --workspace --all-features
+
+# nodus-backend
+cargo fmt --all -- --check && \
+  RUSTFLAGS="-D warnings" cargo clippy --workspace --lib --bins -- -D warnings
+```

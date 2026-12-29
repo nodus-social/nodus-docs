@@ -1,0 +1,36 @@
+---
+title: Nodus Sync Protocol v1 (nodus.sync.v1)
+description: Interactive scoped federation extending ActivityPub with HTTP/3 streaming, serialize-once fan-out, SHA-256 reconciliation, and AP deduplication.
+---
+
+**Nodus Sync Protocol v1 (`nodus.sync.v1`)** extends ActivityPub between consenting servers with two conformance levels:
+
+- **Level 1 (`dedup`):** Stateless, zero-event-log reconciliation. No lease required. Peers call `reconcile_check` (1-RTT version check) or two-phase SHA-256 `reconcile_buckets` → `reconcile_inventory` → `fetch_entities` so unchanged posts are never refetched.
+- **Level 2 (`stream`):** Adds leases, a 7-day `sync_event` log (`604800s`), coalesced `pull_delta`, cold-start `pull_snapshot`, and live HTTP/3-preferred **SSE** or **WebSocket upgrade**.
+
+```mermaid
+sequenceDiagram
+  participant L as SyncListener
+  participant P as SyncProvider
+  L->>P: GET /.well-known/nodus-sync
+  P-->>L: sync_manifest (dedup + stream, Alt-Svc h3)
+  L->>P: POST /federation/sync/v1/leases (suppress_ap_push=true)
+  P-->>L: 201 sync_lease (lease_id, cursor_seq)
+  L->>P: GET /federation/sync/v1/stream?lease_id=...
+  P-->>L: event: batch (prev_to_seq=10, to_seq=12)
+  L->>P: POST /federation/sync/v1/delta (after_seq=8, up_to_seq=10, coalesce=true)
+  P-->>L: 200 delta_response (or 410 cursor_expired)
+```
+
+## Serialize-Once Fan-Out & Global Interactions Grouping
+
+Non-interaction events emit instantly (`batch_window_ms: 0` default): the provider serializes each event **once** into `Arc<str>` and multiplexes it via topic indices (`actor_uri`, `entity_uri`, `instance_public`). High-churn `interactions` updates share the exact same subscriber set per status, so the provider groups dirty counters globally inside `interactions_coalesce_ms` (`3000ms` default) before serializing once. Subscribers handle their own local Postgres write batching (`50` events / `250ms`).
+
+## Four-Layer Skipped-Delta Recovery
+
+1. **Inline `prev_to_seq` gap detection:** Buffer incoming live batches in a bounded ring and run bounded `POST /delta`.
+2. **Publisher lag notice (`event: gap`):** Slow peers get `pull_delta` or `reconcile` without stalling fast peers.
+3. **Heartbeat drift & `Last-Event-ID` reconnect:** Persistent `head_seq > last_applied_seq` beyond 30 s triggers delta catch-up.
+4. **7-day expiry (`410 cursor_expired`) & periodic dedup audit:** Runs `reconcile_buckets` → `reconcile_inventory` → `fetch_entities`, applies changes/tombstones, then resumes `delta` from `reconcile_seq`.
+
+See the machine-checked XML contracts: [Shared Types](../reference/shared-types/), [Dedup Contract](../reference/sync-dedup/), and [Stream Contract](../reference/sync-stream/).

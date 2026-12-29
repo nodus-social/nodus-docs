@@ -1,0 +1,21 @@
+---
+title: Provided HTTP, SSE & WS APIs
+description: Canonical Nodus API endpoints, Mastodon v1/v2 compatibility, Misskey compatibility, and OpenAPI aggregation.
+---
+
+`nodus-api` serves three coordinated client surfaces backed by one Postgres store:
+
+1. **Canonical Nodus API** — capability discovery, SQL-backed filtering/sorting, reactions, groups, libraries, live remote timelines, and translation.
+2. **Mastodon v1/v2 Compatibility** — OAuth, accounts, statuses, timelines, notifications, conversations, lists, bookmarks, favourites, polls, filters, and `/api/v1/streaming`.
+3. **Misskey Compatibility** — selected endpoints and rich profile fields (avatar decorations, roles/badges, `isCat`, custom emoji reactions).
+
+## Key Endpoints
+
+| Endpoint | Notes |
+| --- | --- |
+| `GET /api/v1/meta` | Server capability advertisement read by `nodus-sdk` before enabling optional UI doors. |
+| `GET /api/v1/accounts/:id/statuses` | SQL-backed `only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` (`newest`/`oldest`/`liked`/`boosted`), and `offset:` cursors. |
+| `GET /api/v1/accounts/:id/{followers,following}` | SQL-backed `q`, `filter` (`all`/`mutuals`/`follows_you`/`you_follow`/`local`/`remote`), `sort`, `offset:` cursors, plus `x-nodus-backfill: pending`. |
+| `PUT/DELETE /api/v1/statuses/:id/reaction` | Unicode and custom emoji reactions (preserving remote reaction emoji URLs). |
+| `GET /api/v1/streaming` | Live SSE/WS events (`update`, `notification`, `conversation`, `delete`, `filters_changed`). |
+| `GET /.well-known/nodus-sync` | NSP v1 discovery manifest served by `nodus-sync-provider`. |

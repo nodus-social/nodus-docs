@@ -1,0 +1,13 @@
+---
+title: nodus-web SSR & Core-First CSR
+description: Leptos SSR/CSR architecture, #nodus-page hydration islands, 0 ms prefetching, and zero passive loading banners.
+---
+
+Both signed-in and signed-out SSR render local and remote threads (`/@user@host/{id}`) and profiles (`/@user@host`), emitting `#nodus-page` JSON islands covering `home`, `local`, `federated`, `thread`, `account`, `public_account`, `notifications`, `conversations`, `lists`, `scheduled`, `directory`, `search`, `favourites`, and `bookmarks`.
+
+1. **Before mount:** `crates/web-client/src/state/bridge/seed.rs` runs `adopt_pending()` to populate `PUBLIC_STATUS`, `PUBLIC_ACCOUNT`, `THREAD_CONTEXT`, and the SDK store before Leptos hydrates.
+2. **Warm navigation (0 ms):** `crates/web-client/src/router/prefetch.rs` commits cached entities synchronously (including Feed `PostItem`s via `cache_feed_posts`).
+3. **Cold navigation (bounded 2.5 s):** Fetches *only* the core entity with stale-click cancellation (`NAV_SEQ`) before swapping routes.
+4. **Pagination by 10:** Pure `aria-hidden="true"` `StatusCardSkeletonList` / `AccountRowSkeletonList` placeholders (`data-skeleton="account"`) during cold/backfill SSR, never-unmounting filter bars, and real totals (e.g. `10 of 3338 loaded`).
+
+Do not add passive `"Loading thread…"`, `"Loading replies…"`, `"Loading older posts…"`, or `"Loading followers…"` transition banners (`INV-WEB-01`).

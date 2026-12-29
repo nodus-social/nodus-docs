@@ -1,0 +1,17 @@
+---
+title: 3rd-Party Client Cookbook
+description: Practical guide for native and wasm32 apps integrating nodus-sdk.
+---
+
+## Choosing Cargo Features
+
+- Default (`["mastodon", "misskey"]`): connects seamlessly to Nodus, Mastodon, and Misskey instances.
+- `--no-default-features`: lean Nodus-only client talking purely to `nodus-protocol`.
+- `wasm` on `nodus-protocol`: compiles cleanly for `wasm32-unknown-unknown`.
+
+## Best Practices
+
+1. **Read `/api/v1/meta` first** to gate optional UI (reactions, groups, libraries, layout editor, translation) on server capabilities rather than hardcoding host checks.
+2. **Paginate by `10`** using server-backed `offset:` cursors and SQL filters rather than downloading full user histories.
+3. **Render natural media aspect ratios** from `meta.original` / `meta.small` alongside the server-provided blurhash placeholder to eliminate layout shifts.
+4. **Perform real server-side sign-out** (revoke the token/session on the backend before clearing local cache).

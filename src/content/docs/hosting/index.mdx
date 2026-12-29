@@ -1,0 +1,31 @@
+---
+title: Hosting Overview
+description: Supported Nodus deployment topologies, required dependencies, and hardware sizing.
+---
+
+Nodus supports three deployment shapes running the exact same Rust binaries and database schema:
+
+- **Nodus AIO (`ghcr.io/nodus-social/nodus-aio`):** Nextcloud-AIO-style master container running a setup wizard and managing sibling role containers over the Docker socket. Best for single-host self-hosting.
+- **Multi-role Docker Compose / Kubernetes:** Run each of the 10 published `nodus-backend-*` role images plus `nodus-web` independently. Best for production scale, rolling restarts, and isolated resource limits.
+- **Umbrella binary (`nodus <role>` / systemd):** A single compiled binary starting any role (`api`, `media-worker`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`, or `aio`).
+
+```mermaid
+flowchart LR
+  Edge["Caddy HTTP/3 Edge"] --> Api["nodus-api :3000"]
+  Edge --> Web["nodus-web-server :8080"]
+  Edge --> SyncP["nodus-sync-provider :3010"]
+  Api --> Pg["PostgreSQL 15+"]
+  SyncP --> Pg
+  SyncL["nodus-sync-listener"] --> Pg
+  Api --> Valkey["Valkey (optional)"]
+  Api --> Translate["LibreTranslate (optional)"]
+```
+
+## Runtime Dependencies
+
+| Component | Required | Purpose |
+| --- | --- | --- |
+| **PostgreSQL 15+** (`pg_trgm`, `citext`, optional `pgvector`) | Yes | Authoritative state, migrations `0001`–`0097`, SQL timelines, sync logs, and queues. |
+| **Caddy** (or TLS proxy with HTTP/3) | Recommended | Terminates TLS, advertises `Alt-Svc: h3=":443"`, and routes `/api`, `/federation/sync/`, and SSR. |
+| **Valkey / Redis** | Optional | Multi-replica home timeline shard caching and cache invalidation fan-out. |
+| **LibreTranslate** | Optional | Piece-preserving post translation backed by a prunable Postgres cache (`0087_translations.sql`). |

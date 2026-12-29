@@ -1,51 +1,44 @@
 {
-  "name": "@nodus/docs",
+  "name": "@nodus/docs-spec",
   "version": "0.1.0",
   "exports": {
-    "./parser": "./scripts/protocol/load.ts",
-    "./ir": "./scripts/protocol/ir.ts",
-    "./validator": "./scripts/protocol/validate.ts",
-    "./emitters/docs": "./scripts/emit/docs.tsx",
-    "./pipeline": "./scripts/main.ts"
+    "./diagrams": "./scripts/diagrams/index.ts"
   },
   "tasks": {
-    "build": "deno run --allow-read --allow-write --allow-run --allow-env --allow-sys scripts/cli.ts",
-    "check": "deno run --allow-read --allow-write --allow-run --allow-env --allow-sys scripts/cli.ts --check",
+    "spec:build": "deno run --allow-read --allow-write scripts/spec/cli.ts",
+    "spec:check": "deno run --allow-read scripts/spec/cli.ts --check",
+    "spec:sync": "deno run --allow-read --allow-write scripts/spec/cli.ts --sync-rust",
     "test": "deno test --allow-read --allow-write",
     "fmt": "deno fmt",
     "fmt:check": "deno fmt --check",
     "lint": "deno lint",
-    "typecheck": "deno check scripts/cli.ts scripts/main.ts tests/",
-    "ci": "deno task fmt:check && deno task lint && deno task typecheck && deno task test && deno task check"
+    "typecheck": "deno check scripts/spec/cli.ts scripts/diagrams/index.ts tests/",
+    "ci": "deno task fmt:check && deno task lint && deno task typecheck && deno task test && deno task spec:check"
   },
   "fmt": {
     "lineWidth": 100,
     "indentWidth": 2,
     "semiColons": true,
     "exclude": [
-      "build/generated",
-      "documentation/PLAN.md"
+      "node_modules",
+      "dist",
+      ".astro",
+      "spec/generated",
+      "src/content/docs/protocols/reference"
     ]
   },
   "lint": {
     "exclude": [
-      "build/generated",
-      "documentation/PLAN.md"
+      "node_modules",
+      "dist",
+      ".astro",
+      "spec/generated",
+      "src/content/docs/protocols/reference"
     ]
   },
   "compilerOptions": {
     "strict": true,
     "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "jsx": "react-jsx",
-    "jsxImportSource": "preact"
-  },
-  "imports": {
-    "@tailwindcss/cli": "npm:@tailwindcss/cli@^4.3.3",
-    "tailwindcss": "npm:tailwindcss@^4.3.3",
-    "preact": "npm:preact@^10.26.0",
-    "preact/jsx-runtime": "npm:preact@^10.26.0/jsx-runtime",
-    "preact-render-to-string": "npm:preact-render-to-string@^6.5.13"
-  },
-  "nodeModulesDir": "auto"
+    "exactOptionalPropertyTypes": true
+  }
 }

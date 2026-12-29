@@ -1,0 +1,35 @@
+---
+title: Nodus Documentation
+description: Rust-native, Mastodon-compatible Fediverse platform with Misskey hybrid federation, Nodus Sync Protocol v1, and core-first SSR/WASM web UX.
+template: splash
+hero:
+  tagline: Five focused books covering what Nodus is, how to host it, how it federates, how the backend works, and how to build clients on its APIs and SDK.
+  actions:
+    - text: What is Nodus?
+      link: ./overview/
+      icon: right-arrow
+    - text: Host an Instance
+      link: ./hosting/
+      variant: minimal
+      icon: setting
+---
+
+import { Card, CardGrid } from "@astrojs/starlight/components";
+
+<CardGrid>
+  <Card title="1. About Nodus" icon="open-book">
+    What Nodus is, how it compares to Mastodon and Misskey, its user-facing features, and the engineering decisions behind it. [Explore About Nodus →](./overview/)
+  </Card>
+  <Card title="2. Server Hosting" icon="setting">
+    Deploy with Nodus AIO, multi-role Docker Compose, or the umbrella binary with HTTP/3 Caddy routing and automated retention. [Explore Server Hosting →](./hosting/)
+  </Card>
+  <Card title="3. Protocols &amp; NodusSync" icon="document">
+    ActivityPub baseline, Misskey hybrid federation, and Nodus Sync Protocol v1 (`nodus.sync.v1`) backed by machine-checked XML wire contracts. [Explore Protocols →](./protocols/)
+  </Card>
+  <Card title="4. Backend Development" icon="laptop">
+    Engineering guides for `nodus-backend` (Rust 2021), `nodus-server-sdk` (Rust 2024), storage migrations, backfill, and `nodus-recommender`. [Explore Backend Docs →](./backend/)
+  </Card>
+  <Card title="5. Frontend, APIs &amp; SDK" icon="puzzle">
+    HTTP/SSE/WS APIs, the `matrix-rust-sdk`-inspired `nodus-sdk` state machine, and the `nodus-web` Leptos SSR/CSR client. [Explore Frontend &amp; SDK →](./frontend-sdk/)
+  </Card>
+</CardGrid>

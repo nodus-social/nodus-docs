@@ -1,0 +1,26 @@
+---
+title: Advanced Federation & Misskey Hybrid
+description: Solving unfollowed profiles, rich metadata, live timelines, and missing deletes without overwhelming remote hosts.
+---
+
+ActivityPub excels at pushing *new* activities to *followers*, but leaves gaps on unfollowed remote profiles, rich Misskey metadata (avatar decorations, roles, custom emoji reactions, `isCat`, per-image sensitivity), hidden graphs, and stale deletes.
+
+```mermaid
+flowchart LR
+  AP["ActivityPub Push (Inbox/Outbox)"] --> Hybrid["Nodus Hybrid Ingest"]
+  Misskey["Misskey Native API + Live WS"] --> Hybrid
+  Reconcile["Outbox Window &amp; Thread 404/410"] --> Hybrid
+  Hybrid --> Store["Canonical Postgres Store"]
+  Store --> NSP["Nodus Sync Protocol v1"]
+```
+
+## Key Mechanisms
+
+- **First-page synchronous fetch (10 items):** Cold loads fetch only `10` items synchronously (`SYNC_MAX_ITEMS = 10`, `MISSKEY_SYNC_LIMIT = 10`).
+- **Misskey native graph backfill:** Prefers `POST /api/users/{followers,following}` (`100`/page, `untilId` pagination) and falls back to ActivityPub `OrderedCollection`. Never diff-stops until `account_graph_backfill.completed_at IS NOT NULL` (`INV-FED-02`).
+- **Single-WebSocket live remote timeline:** Opens one shared WebSocket per active remote Misskey server, forwarding `noteUpdated/deleted` and `channel/noteDeleted` as SSE `event: delete`.
+- **Unfollowed delete reconciliation:** Complete outbox pages reconcile missing notes within the page window (60 s grace on page 1; 2+ dated notes on older pages), and focal thread fetches delete cached remote notes on HTTP `404`/`410`/`Tombstone`.
+
+## Polite Host Budgets (`INV-FED-01`)
+
+Background walks serialize to **at most 1 active graph walk per host**, wait `1.2s` between pages (`30` pages/burst), limit ActivityPub actor fetches to `2` concurrent with `250ms` spacing, and honor `429`/`503` `Retry-After` cooldowns clamped to `30s..=900s`.

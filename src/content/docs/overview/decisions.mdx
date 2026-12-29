@@ -1,0 +1,33 @@
+---
+title: Approaches & Design Decisions
+description: The architectural principles and trade-offs behind Nodus's SDK, backend, federation, and documentation design.
+---
+
+Every major part of Nodus reflects an explicit engineering trade-off:
+
+## 1. Nodus-first protocol model (with thin Mastodon & Misskey adapters)
+
+Earlier Fediverse SDKs often model Mastodon's JSON as the core type system and bolt extensions onto the side. Nodus **inverts that**: `nodus-protocol` is the canonical source of truth, and both Mastodon and Misskey are thin adapters inside `nodus-sdk`. That prevents Mastodon's limitations (no reactions, no per-image sensitivity, no SQL filters) from leaking across the entire app while still allowing full compatibility.
+
+## 2. Heavy state machine in the SDK, lightweight UI in the browser
+
+Inspired by **`matrix-rust-sdk`**, `nodus-sdk` owns the `AppState` & `Command` state machine, `LinkedChunk` timelines, LRU caching, `VersionedPersistence`, `WeakSdk` stream sinks, in-flight request deduplication, and offline `SendQueue`. Meanwhile `nodus-web` stays thin: it renders SDK state and delegates filtering, sorting, and pagination (by `10`) to the backend SQL layer instead of pulling thousands of posts into browser RAM.
+
+## 3. Single SQL seam & Rust edition discipline
+
+Inside `nodus-backend`, **all SQL lives in `crates/store`**. API handlers never name database tables directly. `nodus-backend` intentionally remains on Rust edition **2021** while `sdk`, `server-sdk`, `web`, and `recommender` run edition **2024**, with `-D warnings` and `clippy::pedantic` enforced across every CI workflow.
+
+## 4. Splitable role services behind one umbrella binary
+
+Production scales across 10 focused role images (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`), yet every role is just a library function wrapped by a tiny binary and registered in `services/nodus`. Self-hosters get AIO simplicity; larger operators get horizontal scaling without two diverging codebases.
+
+## 5. Polite hybrid federation graduating to NodusSync (`nodus.sync.v1`)
+
+Pure ActivityPub fails unfollowed profiles and deletes. Rather than hammering remote servers, Nodus fetches only `10` items synchronously, serializes background walks to **1 per host** with `1.2s` delays and `Retry-After` clamping, and reconciles outbox windows. For consenting Nodus instances, **Nodus Sync Protocol v1** eliminates polling altogether with:
+
+- **Level 1 (`dedup`)** stateless SHA-256 bucket reconciliation (no event log required).
+- **Level 2 (`stream`)** serialize-once multiplexed SSE/WebSocket fan-out, global 3 s `interactions` coalescing, 7-day retention, and `suppress_ap_push` deduplication against ActivityPub.
+
+## 6. Hybrid docs: Markdown for prose, XML for machine-checked contracts
+
+Narrative guides live in **Astro Starlight MDX** (fast search, syntax highlighting, tabs, readable on GitHub). Pure wire contracts, exchange rules, and invariants stay in **strict XML** (`spec/*.xml`), compiling to both Starlight reference pages and **`protocol.json`**, which Rust tests in `server-sdk` and `nodus-backend` assert against directly so docs and code cannot drift.

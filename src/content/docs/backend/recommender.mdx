@@ -1,0 +1,11 @@
+---
+title: Recommender Engine
+description: How nodus-recommender computes pgvector similarity and ranking signals asynchronously.
+---
+
+The sibling `recommender/` workspace (`feeds`, `calculator`, `store`, `cache`, `net`) runs two roles:
+
+- **`nodus-calc`:** Crawls public interactions, computes embeddings and similarity signals in PostgreSQL (`pgvector`), and maintains ranking tables.
+- **`nodus-feed`:** Serves low-latency browse and recommendation feeds without running heavy scoring inside `nodus-api` or the browser.
+
+Private, direct, followers-only, and suspended content are strictly excluded from public recommendation candidates.

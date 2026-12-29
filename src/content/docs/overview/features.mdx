@@ -1,0 +1,32 @@
+---
+title: Features & User Experience
+description: User-facing capabilities that define Nodus across timelines, profiles, media, translation, accessibility, and security.
+---
+
+## Zero Passive `"Loading…"` Transitions
+
+Both signed-in and signed-out SSR render real profiles and threads immediately with `#nodus-page` JSON islands. On client navigation, warm clicks commit synchronously in **0 ms** from cache, and cold links fetch *only* the core entity (bounded to 2.5 s) before swapping routes. Placeholders appear only as pure `aria-hidden="true"` skeletons during cold/backfill SSR—never distracting transition banners.
+
+## Rich Profiles & Social Parity
+
+- **Avatar decorations, roles, and badges** loaded directly with the account payload (including Misskey accounts like `@teruisi@misskey.io` and `@ochanomiya@misskey.io`).
+- **`isCat` animated cat ears** and online status badges synced with supported peers.
+- **SQL-backed profile browsing** (`only_media`, `exclude_replies`, `exclude_reblogs`, `only_replies`, `sort` by newest/oldest/liked/boosted, paginated by `10`).
+- **SQL-backed follower/following filtering** (`q`, `mutuals`, `follows_you`, `you_follow`, `local`, `remote`) with accurate totals and polite background graph backfill (`x-nodus-backfill: pending`).
+- **Boost graph, groups, and libraries** (`0093_feed_groups.sql`, `0094_status_boost_graph.sql`, `0072_library.sql`).
+
+## Media, Blurhash & Per-Image Sensitivity
+
+- Images and video thumbnails store **natural dimensions and blurhash placeholders** on the backend so cards reserve exact aspect ratios before images load.
+- **Per-image sensitivity flags** keep blurred and revealed frames geometrically identical—uncensoring never triggers layout shift.
+- Reveal/hide state persists across card, body, and quote remounts on `wasm32`.
+
+## Live Remote Timelines & Piece-Preserving Translation
+
+- **Single-WebSocket Misskey live timeline:** Viewers can watch a remote server's live timeline while only one shared WebSocket opens on the backend per active host, propagating remote deletions cleanly over SSE `event: delete`.
+- **HTML-safe translation:** Status bodies are tokenized into translatable pieces and batched to LibreTranslate (`format: "text"` with alternatives), preserving links, mentions, and custom emoji, cached in Postgres (`0087_translations.sql`).
+
+## Accessibility & Security
+
+- **Keyboard Tab a11y:** Inset `focus-visible` rings on media/overlays, non-interactive blurred tiles behind `SensitiveOverlay` with `request_animation_frame` focus handoff after uncensoring (first activation uncensors, second opens the lightbox), and `Escape`/outside `pointerdown` picker dismissal.
+- **Auth & session security:** Built-in OAuth 2.1, optional custom OIDC, invite/approval flows, real server-side sign-out, trusted-proxy IP extraction, and privacy-preserving session IP risk analysis.

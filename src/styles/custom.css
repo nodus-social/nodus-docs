@@ -1,0 +1,28 @@
+:root {
+  --sl-color-accent-low: #172542;
+  --sl-color-accent: #7db4ff;
+  --sl-color-accent-high: #cce0ff;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #dbeafe;
+  --sl-color-accent: #1d4ed8;
+  --sl-color-accent-high: #1e3a8a;
+}
+
+.nodus-diagram {
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--sl-color-bg-nav);
+  overflow-x: auto;
+}
+
+.nodus-diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  color: var(--sl-color-text);
+}

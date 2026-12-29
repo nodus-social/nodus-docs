@@ -1,0 +1,17 @@
+---
+title: Service Crates & NSP Services
+description: Library-plus-thin-binary role pattern and internals of nodus-sync-provider and nodus-sync-listener.
+---
+
+Every deployed role pairs a reusable library crate with a thin binary wrapper so `services/nodus` (the umbrella binary) invokes the exact same `run()` / `plan()` path without drift. `crates/runtime` unifies logging, Postgres preparation, telemetry/gRPC control listeners, and graceful shutdown.
+
+## `services/sync-provider` (`0.0.0.0:3010`)
+
+- **`auth.rs`:** Verifies draft-cavage HTTP Signatures with SSRF guards and checks `remote_block` / `domain_pause`.
+- **`hub.rs`:** Topic-indexed serialize-once multiplexer (`Arc<str>`), `PgListener` on `nodus_sync_events` with 1 s poll fallback, and global dirty-status `interactions` coalescer (`3000ms` default).
+- **`routes.rs`:** Serves `/.well-known/nodus-sync` and every contract endpoint verified against `protocol.json` by `router_mounts_all_protocol_json_endpoints` (`SSE` + WebSocket upgrade on `GET /federation/sync/v1/stream`).
+
+## `services/sync-listener` (gRPC `Control`)
+
+- Seeds optional `NODUS_SYNC_PEERS` into `sync_subscription`.
+- Discovers peer manifests, opens/renews leases at 50% TTL, runs cold-start `snapshot` bootstrap for `instance_public`, tails SSE/WS with `GapTracker` and local write batching (`50` events / `250ms`), and executes Level 1 SHA-256 reconciliation on `410 cursor_expired` or periodic audits.

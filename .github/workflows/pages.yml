@@ -1,8 +1,6 @@
 ---
 name: Pages
 
-# Publishes the generated documentation to GitHub Pages from the artifact CI
-# produced in the run that triggered this workflow.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -22,18 +20,18 @@ concurrency:
 
 jobs:
   build:
-    name: build
+    name: package site
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Download the site CI built
         if: github.event_name == 'workflow_run'
         uses: actions/download-artifact@v4
         with:
           name: site
-          path: site
+          path: dist
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
@@ -46,34 +44,28 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Install the stylesheet toolchain
+      - uses: actions/setup-node@v4
         if: github.event_name == 'workflow_dispatch'
-        run: deno install --allow-scripts
+        with:
+          node-version: "24"
+          cache: npm
 
-      - name: Build the site
+      - name: Build site on manual dispatch
         if: github.event_name == 'workflow_dispatch'
-        run: deno task build
+        run: deno task spec:build && npm ci && npm run build
 
       - uses: actions/configure-pages@v5
         with:
           enablement: true
 
-      - name: Package the downloaded artifact
-        if: github.event_name == 'workflow_run'
-        uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
-
-      - name: Package the locally built site
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: build/generated/docs
+          path: dist
 
   deploy:
     name: deploy
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

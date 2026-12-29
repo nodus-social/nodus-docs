@@ -1,0 +1,56 @@
+---
+title: Multi-Role Services & Ingress
+description: The 10 published backend role images, nodus-web SSR bundle, and Caddy HTTP/3 routing.
+---
+
+Caddy is the only publicly exposed process. It terminates TLS (HTTP/3 QUIC, HTTP/2, HTTP/1.1), emits `Alt-Svc: h3=":443"; ma=86400`, and splits traffic cleanly between `nodus-api`, `nodus-sync-provider`, `nodus-media`, and `nodus-web-server`:
+
+```mermaid
+flowchart TD
+  Internet["Clients &amp; Remote Peers"] --> Caddy["Caddy TLS / HTTP/3 :443"]
+  Caddy -->|"/.well-known/nodus-sync, /federation/sync/v1/*"| SyncP["nodus-sync-provider :3010"]
+  Caddy -->|"/api/*, /users/*, /inbox, /nodeinfo/*"| Api["nodus-api :3000"]
+  Caddy -->|"/media/*"| Media["nodus-media :3003"]
+  Caddy -->|"HTML / SSR / static /srv/nodus"| Web["nodus-web-server :8080"]
+```
+
+## Example Caddyfile Routing
+
+```text
+nodus.example {
+  handle /.well-known/nodus-sync {
+    reverse_proxy sync-provider:3010
+  }
+  handle /federation/sync/v1/* {
+    reverse_proxy sync-provider:3010 {
+      flush_interval -1
+    }
+  }
+  handle /media/* {
+    reverse_proxy media:3003
+  }
+  handle /api/* {
+    reverse_proxy api:3000 {
+      flush_interval -1
+    }
+  }
+  handle {
+    reverse_proxy web:8080
+  }
+}
+```
+
+## The 10 Published Backend Role Images
+
+| Role | Image | Default Bind | Responsibility |
+| --- | --- | --- | --- |
+| `api` | `nodus-backend-api` | `0.0.0.0:3000` | Mastodon/Misskey/Nodus APIs, OAuth/OIDC, ActivityPub inbox/outbox, live streams, backfill. |
+| `media` | `nodus-backend-media` | `0.0.0.0:3003` | Serves media blobs and `ffmpeg`/`ffprobe` variants. |
+| `feed` | `nodus-backend-feed` | `0.0.0.0:3000` | Recommendation and browse feed service surface. |
+| `scan` | `nodus-backend-scan` | Control gRPC | Media/content scanner sweep worker. |
+| `prune` | `nodus-backend-prune` | Control gRPC | Hourly retention: orphaned media, tombstones, link previews, remote status TTL, and 7-day `sync_event` compaction. |
+| `calc` | `nodus-backend-calc` | Control gRPC | Recommender crawling, similarity, and ranking loop. |
+| `docs` | `nodus-backend-docs` | `:3006` / gRPC `:3007` | Push-based OpenAPI aggregator and Swagger UI. |
+| `propagator` | `nodus-backend-propagator` | `:3008` / gRPC `:3009` | Internal micro-batched SSE/gRPC event propagator. |
+| `sync-provider` | `nodus-backend-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) HTTP/SSE/WS provider with serialize-once fan-out. |
+| `sync-listener` | `nodus-backend-sync-listener` | Control gRPC | Nodus Sync Protocol v1 subscriber worker with lease renewal, gap recovery, and dedup reconciliation. |

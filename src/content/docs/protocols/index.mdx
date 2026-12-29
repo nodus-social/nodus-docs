@@ -1,0 +1,19 @@
+---
+title: Protocols Overview
+description: How Nodus layers ActivityPub, Misskey hybrid federation, and Nodus Sync Protocol v1 (nodus.sync.v1).
+---
+
+Nodus approaches federation in three progressive layers:
+
+1. **[ActivityPub Baseline](./activitypub/)** — standard Fediverse interoperability (WebFinger, NodeInfo 2.0, RSA-SHA256 HTTP Signatures, Authorized Fetch, polls, quotes, moves, tombstones).
+2. **[Advanced Federation & Misskey Hybrid](./advanced-federation/)** — polite native API backfill, single-WebSocket live remote timelines, outbox delete reconciliation, and rich metadata parity (decorations, roles, reactions, `isCat`).
+3. **[Nodus Sync Protocol v1 (`nodus.sync.v1`)](./nodus-sync/)** — interactive, HTTP/3-friendly scoped federation with stateless SHA-256 reconciliation (`dedup`) and serialize-once live SSE/WS streaming (`stream`), backed by machine-checked XML contracts under `spec/`.
+
+## Generated XML Reference
+
+- [Shared Types](./reference/shared-types/)
+- [Dedup Contract (Level 1)](./reference/sync-dedup/)
+- [Stream Contract (Level 2)](./reference/sync-stream/)
+- [Dedup Exchanges](./reference/dedup-exchange/)
+- [Stream & Lease Exchanges](./reference/stream-exchange/)
+- [Invariant Verification Matrix](./reference/invariants/)

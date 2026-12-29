@@ -1,0 +1,19 @@
+---
+title: UI, A11y & Mobile Performance
+description: Memoization, blurhash aspect-ratio framing, per-image sensitivity, Tab navigation a11y, and nodus-ui guard tests.
+---
+
+## Mobile Performance
+
+- Memoize (`Memo::new`) reactive reads driven by global `revision()` counters (`StatusCard`, `TimelineScreen`, `bridge`, `provider`, `misskey::reactions`).
+- Guard newly scrolled-in `StatusCard`s against double-mounting after hydration (`HYDRATED` flag).
+- Cache 12×12 blurhash placeholders in `nodus-ui::blurhash` rendered at `background-size: 100% 100%`, and precompute original post HTML once in `StatusBody`.
+- Keep sticky/fixed mobile top & bottom bars opaque without `backdrop-blur`, and keep `[contain:layout_style]` on status cards.
+
+## Per-Image Sensitivity & Keyboard Tab A11y
+
+Images render at natural aspect ratios (`aspect-ratio: auto W / H; object-contain`) with identical boxing between blurred and revealed states so uncensoring causes zero layout shift. `nodus-ui::sensitive` remembers reveal/hide state across remounts on `wasm32` while remaining stateless on SSR.
+
+Keyboard Tab navigation uses inset `focus-visible` rings on media/overlays, non-interactive blurred tiles behind `SensitiveOverlay`, `request_animation_frame` focus handoff after uncensoring (first press uncensors, second opens the image), and `Escape` + outside `pointerdown` dismissal for reaction and emoji pickers.
+
+Preserve the daisyUI theme and all `nodus-ui` guard tests (`cargo test -p nodus-ui`, `INV-WEB-02`).

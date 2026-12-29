@@ -1,0 +1,24 @@
+---
+title: Nodus Client SDK (nodus-sdk)
+description: matrix-rust-sdk-inspired local state machine built around canonical nodus-protocol with thin Mastodon and Misskey adapters.
+---
+
+`nodus-sdk` (Rust edition 2024) makes **`nodus-protocol`** the single source of truth while exposing thin Mastodon and Misskey adapters (`default = ["mastodon", "misskey"]`). `nodus-web` consumes `nodus-protocol` directly with zero direct `nodus-mastodon` references (`INV-SDK-01`).
+
+```mermaid
+flowchart TD
+  App["nodus-web / 3rd-party Client"] --> State["AppState &amp; Command State Machine"]
+  State --> Cache["LinkedChunk + LRU + VersionedPersistence"]
+  State --> Queue["SendQueue (online/offline flush)"]
+  State --> Sync["SyncService + WeakSdk Stream Sinks"]
+  Sync --> Proto["nodus-protocol (Canonical HTTP/WS/SSE)"]
+  Proto --> Mastodon["Thin Mastodon Adapter"]
+  Proto --> Misskey["Thin Misskey Adapter"]
+```
+
+## Key Building Blocks
+
+- **`AppState` & `Command`:** Deterministic state machine with SDK-owned page/timeline in-flight deduplication.
+- **`LinkedChunk` & LRU Cache:** Gap-aware timelines persisted via `VersionedPersistence` (`nodus-sdk-cache:v1:` on web).
+- **`SendQueue`:** Queues offline posts/actions and flushes cleanly when connectivity returns.
+- **`WeakSdk` stream sinks:** Non-owning callbacks so background SSE/WS streams never leak client handles.

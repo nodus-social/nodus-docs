@@ -1,0 +1,31 @@
+---
+title: What is Nodus?
+description: A Rust-native, Mastodon-compatible Fediverse platform designed for instant page loads, rich federation, and modular scaling.
+---
+
+**Nodus** is a modern, Mastodon-compatible Fediverse platform built end-to-end in **Rust**. It combines a fast multi-role backend (`nodus-backend`), a canonical protocol & state-machine client SDK (`nodus-sdk`), a Leptos SSR + WebAssembly frontend (`nodus-web`), a `pgvector` recommendation service (`nodus-recommender`), and **Nodus Sync Protocol v1 (`nodus.sync.v1`)** for interactive, HTTP/3-friendly server-to-server syncing.
+
+```mermaid
+flowchart LR
+  Users["Browsers &amp; Apps"] --> Web["nodus-web (SSR + WASM)"]
+  Users --> Api["nodus-api (Mastodon / Misskey / Nodus APIs)"]
+  Web --> Sdk["nodus-sdk (State Machine + Cache)"]
+  Sdk --> Api
+  Api --> Pg["PostgreSQL 15+"]
+  Fed["Mastodon &amp; Misskey Peers"] --> Api
+  Nsp["Nodus Peers (nodus.sync.v1)"] --> Sync["sync-provider / sync-listener"]
+  Sync --> Pg
+```
+
+## Who Nodus is for
+
+- **Users** who want instant page transitions (no `"Loading…"` walls), rich reactions, avatar decorations/badges, live remote timelines, built-in translation, and full keyboard accessibility.
+- **Self-hosters & operators** who want either a single-host wizard (`nodus-aio`) or clean role-separated containers that scale independently without Ruby/Node runtime overhead.
+- **Client developers** who want one Rust SDK (`nodus-sdk`) that talks to Nodus natively and gracefully adapts to Mastodon and Misskey instances.
+- **Protocol & backend engineers** who care about clean SQL seams, polite federation backfill, and machine-checked protocol specs (`protocol.json`).
+
+## Where to go next
+
+- [Compared to Mastodon & Misskey](./comparison/) — honest strengths and trade-offs.
+- [Features & User Experience](./features/) — what feels different when using Nodus day-to-day.
+- [Approaches & Design Decisions](./decisions/) — the *why* behind our architecture.

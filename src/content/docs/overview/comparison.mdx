@@ -1,0 +1,26 @@
+---
+title: Compared to Mastodon & Misskey
+description: Honest comparison of Nodus against Mastodon, Misskey, and Pleroma/Akkoma across architecture, UX, federation, and operations.
+---
+
+Nodus does **not** break compatibility with the Fediverse: existing Mastodon apps, ActivityPub servers, and Misskey instances interoperate out of the box. Where Nodus diverges is *how* it stores, federates, renders, and syncs data.
+
+| Dimension | Mastodon | Misskey | Pleroma / Akkoma | Nodus |
+| --- | --- | --- | --- | --- |
+| **Backend runtime** | Ruby on Rails + Sidekiq + Node streaming | Node.js / TypeScript | Elixir / BEAM | **Rust** (`axum`, `tokio`, `sqlx`, `tonic`) |
+| **Deployment shape** | Web + Sidekiq + Streaming + PG + Redis | Monolith + PG + Redis | Single node + PG | **Nodus AIO** wizard, **10 split role images**, or single `nodus` umbrella binary |
+| **Client API** | Mastodon v1/v2 | Misskey native API | Mastodon + Pleroma ext | **Canonical Nodus API** + Mastodon v1/v2 + Misskey compatibility |
+| **Client SDK** | Third-party wrappers | `misskey-js` | Third-party wrappers | First-party **`nodus-sdk`** (`matrix-rust-sdk`-inspired state machine + offline `SendQueue`) |
+| **Web rendering** | SPA (React) | SPA (Vue) | SPA | **Core-first Leptos SSR + WASM CSR** (`#nodus-page` islands, 0 ms warm prefetch) |
+| **Unfollowed remote profiles** | Sparse / partial | Rich native browsing | Partial | **Polite Misskey hybrid + AP backfill** (10-item sync first page, rate-limited background walk) |
+| **Emoji reactions & badges** | Favourites only | Native reactions, decorations, roles, `isCat` | Emoji reactions | **Full Unicode & custom emoji reactions**, avatar decorations, badges/roles, `isCat` ears |
+| **Deleted unfollowed posts** | Often linger forever | Native WS delete events | Often linger | **Outbox window reconcile + thread `404`/`410` cleanup + TTL prune + NSP tombstones** |
+| **Server-to-server sync** | Push-only ActivityPub | Push AP + native API | Push-only ActivityPub | **ActivityPub + Nodus Sync Protocol v1** (`dedup` SHA-256 + `stream` SSE/WS) |
+| **Recommendations / discovery** | Trends / directory | Antennas / explore | None built-in | Optional **`nodus-recommender`** (`pgvector` similarity & ranking) |
+| **Ecosystem maturity** | Very high (largest ecosystem) | High (rich Japanese/JP-adjacent ecosystem) | Mature | **Younger & fast-moving** — fewer third-party plugins/themes today |
+
+## When Mastodon or Misskey might fit better
+
+- Choose **Mastodon** if you require the largest existing admin/moderation plugin ecosystem, battle-tested multi-year operational playbooks, or zero custom protocol evolution.
+- Choose **Misskey** if you specifically want MFM widgets, Drive, Play/pages, and the full Misskey web customization ecosystem as your primary interface.
+- Choose **Nodus** if you want **Rust performance**, **instant core-first SSR/CSR UX**, **rich cross-protocol parity** (Mastodon apps + Misskey-grade profiles/reactions/live timelines), **SQL-backed filtering/pagination**, and **interactive scoped federation (`nodus.sync.v1`)**.

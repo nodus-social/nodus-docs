@@ -1,0 +1,12 @@
+---
+title: Backend Overview
+description: Architecture map of nodus-backend, nodus-server-sdk, and nodus-recommender.
+---
+
+Nodus splits server-side engineering across three Rust workspaces:
+
+- **`server-sdk/` (`nodus-server-sdk`, edition 2024):** ActivityPub core, federation signatures, extensions, service auth, and `crates/sync-protocol` (feature `sync`, embedding `protocol.json` for conformance testing).
+- **`nodus-backend/` (edition 2021):** HTTP API, auth/OIDC, single-seam Postgres store & migrations (`0001`–`0097`), gRPC workers, federation & backfill, `sync-provider`, `sync-listener`, and `nodus` umbrella binary.
+- **`recommender/` (`nodus-recommender`, edition 2024):** Similarity, ranking, and `pgvector` migrations.
+
+Start with [Workspace & Build Rules](./workspace/), then explore [Service Crates & NSP](./services/), [Storage & Migrations](./storage/), [Backfill, Media & Auth](./federation-media/), and [Recommender Engine](./recommender/).

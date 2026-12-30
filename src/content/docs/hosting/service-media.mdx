@@ -42,10 +42,22 @@ You have two ways to scale `nodus-media` beyond one container:
       ghcr.io/nodus-social/nodus-backend-media:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     # Run rootless Podman with CPU/RAM caps and SELinux :Z volume labeling
     podman run -d --name nodus-media --restart unless-stopped \
+      --cpus="2.0" --memory="4g" \
+      --env-file "$HOME/nodus/nodus.env" \
+      -e NODUS_BIND=0.0.0.0:3003 \
+      -e NODUS_MEDIA_VIDEO_CODEC=vp8 \
+      -v media-data:/var/lib/nodus/media:Z \
+      ghcr.io/nodus-social/nodus-backend-media:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Run rootful Podman with CPU/RAM caps and SELinux :Z volume labeling
+    sudo podman run -d --name nodus-media --restart unless-stopped \
       --cpus="2.0" --memory="4g" \
       --env-file /etc/nodus/nodus.env \
       -e NODUS_BIND=0.0.0.0:3003 \

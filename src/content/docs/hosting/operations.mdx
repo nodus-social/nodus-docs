@@ -39,13 +39,14 @@ Every backend service runs pending migrations on startup inside a transaction, b
     docker compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    cd /etc/nodus
+    cd "$HOME/nodus"
+    mkdir -p "$HOME/backups"
 
     # Take a safety snapshot first
     podman compose -f compose.yml exec -T postgres \
-      pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F-%H%M).dump"
+      pg_dump -U nodus -Fc nodus > "$HOME/backups/nodus-$(date +%F-%H%M).dump"
 
     # Prune old layers first if disk space is tight, then pull
     podman image prune -f
@@ -53,6 +54,22 @@ Every backend service runs pending migrations on startup inside a transaction, b
 
     # Apply pending SQL migrations explicitly and exit
     podman compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    cd /etc/nodus
+
+    # Take a safety snapshot first
+    sudo podman compose -f compose.yml exec -T postgres \
+      pg_dump -U nodus -Fc nodus | sudo tee "/var/backups/nodus-$(date +%F-%H%M).dump" >/dev/null
+
+    # Prune old layers first if disk space is tight, then pull
+    sudo podman image prune -f
+    sudo podman compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+
+    # Apply pending SQL migrations explicitly and exit
+    sudo podman compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
     ```
   </TabItem>
 </Tabs>
@@ -81,9 +98,9 @@ After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs
     df -h /
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    podman compose -f /etc/nodus/compose.yml up -d \
+    podman compose -f "$HOME/nodus/compose.yml" up -d \
       propagator docs sync-provider api media feed scan prune calc sync-listener
 
     # Verify readiness on the API listener
@@ -91,6 +108,19 @@ After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs
 
     # Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
     podman image prune -f
+    df -h /
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman compose -f /etc/nodus/compose.yml up -d \
+      propagator docs sync-provider api media feed scan prune calc sync-listener
+
+    # Verify readiness on the API listener
+    curl -fsS http://127.0.0.1:3000/readyz
+
+    # Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
+    sudo podman image prune -f
     df -h /
     ```
   </TabItem>
@@ -123,7 +153,7 @@ When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host exe
        docker image prune -f
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
        STAGE=/tmp/nodus-web-extract
        rm -rf "$STAGE" && mkdir -p "$STAGE"
@@ -136,6 +166,21 @@ When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host exe
        podman rm "$cid"
        podman rmi ghcr.io/nodus-social/nodus-web:main
        podman image prune -f
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       STAGE=/tmp/nodus-web-extract
+       rm -rf "$STAGE" && mkdir -p "$STAGE"
+
+       sudo podman image prune -f
+       sudo podman pull ghcr.io/nodus-social/nodus-web:main
+       cid=$(sudo podman create ghcr.io/nodus-social/nodus-web:main)
+       sudo podman cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
+       sudo podman cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
+       sudo podman rm "$cid"
+       sudo podman rmi ghcr.io/nodus-social/nodus-web:main
+       sudo podman image prune -f
        ```
      </TabItem>
    </Tabs>
@@ -183,9 +228,15 @@ Run it as a one-shot job so it scans local originals and eligible cached media, 
       api nodus-api --recompute-blurhashes
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    podman compose -f /etc/nodus/compose.yml run --rm --no-deps \
+    podman compose -f "$HOME/nodus/compose.yml" run --rm --no-deps \
+      api nodus-api --recompute-blurhashes
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman compose -f /etc/nodus/compose.yml run --rm --no-deps \
       api nodus-api --recompute-blurhashes
     ```
   </TabItem>
@@ -224,9 +275,14 @@ curl -fsS -X POST "https://nodus.example/api/v1/admin/media/recompute-blurhashes
       docker compose -f /etc/nodus/compose.yml up -d
       ```
     </TabItem>
-    <TabItem label="Podman">
+    <TabItem label="Podman (Rootless)">
       ```sh
-      podman compose -f /etc/nodus/compose.yml up -d
+      podman compose -f "$HOME/nodus/compose.yml" up -d
+      ```
+    </TabItem>
+    <TabItem label="Podman (Rootful)">
+      ```sh
+      sudo podman compose -f /etc/nodus/compose.yml up -d
       ```
     </TabItem>
   </Tabs>

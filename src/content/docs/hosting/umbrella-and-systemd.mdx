@@ -68,7 +68,7 @@ When you want to run `nodus-web-server` natively under `nodus-ssr.service` on an
     docker rmi ghcr.io/nodus-social/nodus-web:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     STAGE=/tmp/nodus-web-extract
     rm -rf "$STAGE" && mkdir -p "$STAGE"
@@ -79,6 +79,19 @@ When you want to run `nodus-web-server` natively under `nodus-ssr.service` on an
     podman cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
     podman rm "$cid"
     podman rmi ghcr.io/nodus-social/nodus-web:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    STAGE=/tmp/nodus-web-extract
+    rm -rf "$STAGE" && mkdir -p "$STAGE"
+
+    sudo podman pull ghcr.io/nodus-social/nodus-web:main
+    cid=$(sudo podman create ghcr.io/nodus-social/nodus-web:main)
+    sudo podman cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
+    sudo podman cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
+    sudo podman rm "$cid"
+    sudo podman rmi ghcr.io/nodus-social/nodus-web:main
     ```
   </TabItem>
 </Tabs>

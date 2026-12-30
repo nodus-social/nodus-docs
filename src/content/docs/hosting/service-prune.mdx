@@ -40,10 +40,22 @@ Run **exactly 1 replica** of `nodus-prune`. Although all five sweeps are idempot
       ghcr.io/nodus-social/nodus-backend-prune:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     # Start singleton rootless Podman nodus-prune with SELinux :Z label
     podman run -d --name nodus-prune --restart unless-stopped \
+      --env-file "$HOME/nodus/nodus.env" \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3102 \
+      -e NODUS_REMOTE_STATUS_RETENTION_DAYS=14 \
+      -e NODUS_SYNC_EVENT_RETENTION_SECS=604800 \
+      -v media-data:/var/lib/nodus/media:Z \
+      ghcr.io/nodus-social/nodus-backend-prune:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Start singleton rootful Podman nodus-prune with SELinux :Z label
+    sudo podman run -d --name nodus-prune --restart unless-stopped \
       --env-file /etc/nodus/nodus.env \
       -e NODUS_TELEMETRY_BIND=127.0.0.1:3102 \
       -e NODUS_REMOTE_STATUS_RETENTION_DAYS=14 \

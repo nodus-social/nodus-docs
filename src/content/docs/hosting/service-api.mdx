@@ -44,13 +44,22 @@ Because `nodus-api` handles synchronous media uploads and remote preview enrichm
     docker compose -f /etc/nodus/compose.yml ps api
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    # Scale nodus-api with podman compose (or deploy nodus-api@1..3 Quadlet template units)
-    podman compose -f /etc/nodus/compose.yml up -d --scale api=3
+    # Scale nodus-api with rootless podman compose (or nodus-api@1..3 user Quadlet units)
+    podman compose -f "$HOME/nodus/compose.yml" up -d --scale api=3
 
     # Verify active replicas
-    podman compose -f /etc/nodus/compose.yml ps api
+    podman compose -f "$HOME/nodus/compose.yml" ps api
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Scale nodus-api with rootful podman compose (or nodus-api@1..3 system Quadlet units)
+    sudo podman compose -f /etc/nodus/compose.yml up -d --scale api=3
+
+    # Verify active replicas
+    sudo podman compose -f /etc/nodus/compose.yml ps api
     ```
   </TabItem>
 </Tabs>

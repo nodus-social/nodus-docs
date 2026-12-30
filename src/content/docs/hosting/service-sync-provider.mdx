@@ -37,9 +37,20 @@ import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
       ghcr.io/nodus-social/nodus-backend-sync-provider:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     podman run -d --name nodus-sync-provider --restart unless-stopped \
+      --env-file "$HOME/nodus/nodus.env" \
+      -e NODUS_SYNC_PROVIDER_BIND=0.0.0.0:3010 \
+      -e NODUS_SYNC_FULL_POLICY=allowlist \
+      -e NODUS_SYNC_FULL_ALLOWLIST=peer-a.example,peer-b.example \
+      -e NODUS_SYNC_INTERACTIONS_COALESCE_MS=3000 \
+      ghcr.io/nodus-social/nodus-backend-sync-provider:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman run -d --name nodus-sync-provider --restart unless-stopped \
       --env-file /etc/nodus/nodus.env \
       -e NODUS_SYNC_PROVIDER_BIND=0.0.0.0:3010 \
       -e NODUS_SYNC_FULL_POLICY=allowlist \

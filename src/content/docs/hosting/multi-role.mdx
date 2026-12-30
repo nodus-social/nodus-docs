@@ -278,20 +278,37 @@ services:
     docker compose ps
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    cd /etc/nodus
+    cd "$HOME/nodus"
 
-    # Rootless Podman: map host ownership to container UID 10001 inside userns
-    podman unshare chown 10001:10001 /etc/nodus/keys/federation.pem
-    chmod 0600 /etc/nodus/keys/federation.pem
+    # Map host ownership to container UID 10001 inside userns
+    podman unshare chown 10001:10001 "$HOME/nodus/keys/federation.pem"
+    chmod 0600 "$HOME/nodus/keys/federation.pem"
 
-    # Add :Z to bind mounts on SELinux-enforcing hosts (or set label=disable)
-    # e.g. /etc/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro,Z
+    # Ensure net.ipv4.ip_unprivileged_port_start=80 if Caddy binds ports 80/443 directly
+    # Add :Z (private) or :z (shared) to bind mounts on SELinux-enforcing hosts
+    # e.g. ./keys/federation.pem:/etc/nodus/keys/federation.pem:ro,Z
     podman compose up -d postgres valkey
     podman compose run --rm --no-deps api nodus-api --migrate-only
     podman compose up -d
     podman compose ps
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    cd /etc/nodus
+
+    # Rootful Podman maps UID 10001 directly (no podman unshare needed)
+    sudo chown 10001:10001 /etc/nodus/keys/federation.pem
+    sudo chmod 0600 /etc/nodus/keys/federation.pem
+
+    # Add :Z (private) or :z (shared) to bind mounts on SELinux-enforcing hosts
+    # e.g. /etc/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro,Z
+    sudo podman compose up -d postgres valkey
+    sudo podman compose run --rm --no-deps api nodus-api --migrate-only
+    sudo podman compose up -d
+    sudo podman compose ps
     ```
   </TabItem>
 </Tabs>
@@ -352,12 +369,27 @@ WantedBy=multi-user.target
 
 Generate and start the Quadlet units:
 
-```sh
-sudo systemctl daemon-reload
-sudo systemctl enable --now nodus-internal-network nodus-edge-network \
-  nodus-postgres nodus-valkey nodus-api nodus-media nodus-sync-provider
-sudo journalctl -u nodus-api -f
-```
+<Tabs syncKey="container-runtime">
+  <TabItem label="Podman (Rootless)">
+    ```sh
+    # Place unit files in ~/.config/containers/systemd/ and set WantedBy=default.target
+    sudo loginctl enable-linger "$USER"
+    systemctl --user daemon-reload
+    systemctl --user enable --now nodus-internal-network nodus-edge-network \
+      nodus-postgres nodus-valkey nodus-api nodus-media nodus-sync-provider
+    journalctl --user -u nodus-api -f
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Place unit files in /etc/containers/systemd/ with WantedBy=multi-user.target
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now nodus-internal-network nodus-edge-network \
+      nodus-postgres nodus-valkey nodus-api nodus-media nodus-sync-provider
+    sudo journalctl -u nodus-api -f
+    ```
+  </TabItem>
+</Tabs>
 
 <Aside type="note" title="SELinux bind mounts and UID 10001">
   - Use `:Z` on single-container private binds (e.g. `pg-data`) and `:z` on directories shared across multiple containers (`media-data` when bind-mounted instead of a named volume).

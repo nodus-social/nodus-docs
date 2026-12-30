@@ -40,9 +40,19 @@ import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
       ghcr.io/nodus-social/nodus-backend-propagator:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     podman run -d --name nodus-propagator --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3008 \
+      -e NODUS_PROPAGATOR_GRPC_BIND=0.0.0.0:3009 \
+      -e NODUS_PROPAGATOR_BATCH_MS=150 \
+      -e NODUS_PROPAGATOR_MAX_BATCH=100 \
+      ghcr.io/nodus-social/nodus-backend-propagator:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman run -d --name nodus-propagator --restart unless-stopped \
       -e NODUS_BIND=0.0.0.0:3008 \
       -e NODUS_PROPAGATOR_GRPC_BIND=0.0.0.0:3009 \
       -e NODUS_PROPAGATOR_BATCH_MS=150 \

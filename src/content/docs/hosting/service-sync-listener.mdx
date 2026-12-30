@@ -42,9 +42,21 @@ Run **1 replica per peer set**. Do **not** run two identical `nodus-sync-listene
       ghcr.io/nodus-social/nodus-backend-sync-listener:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     podman run -d --name nodus-sync-listener --restart unless-stopped \
+      --env-file "$HOME/nodus/nodus.env" \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3104 \
+      -e NODUS_SYNC_TRANSPORT=sse \
+      -e NODUS_SYNC_SUPPRESS_AP_PUSH=true \
+      -e NODUS_SYNC_PEERS="peer-a.example:instance_public,peer-b.example" \
+      -v "$HOME/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro,Z" \
+      ghcr.io/nodus-social/nodus-backend-sync-listener:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman run -d --name nodus-sync-listener --restart unless-stopped \
       --env-file /etc/nodus/nodus.env \
       -e NODUS_TELEMETRY_BIND=127.0.0.1:3104 \
       -e NODUS_SYNC_TRANSPORT=sse \

@@ -35,7 +35,7 @@ flowchart TD
 
 ### Pattern A: Single-Host AIO (1–25 Users)
 
-- Run [Path 1: Nodus AIO](../aio-quickstart/) (Docker or rootless Podman) on one VPS.
+- Run [Path 1: Nodus AIO](../aio-quickstart/) (Docker, rootless Podman, or rootful Podman) on one VPS.
 - All roles communicate over `/var/run/app/*.sock`; only Caddy binds `80`/`443`.
 - Omit optional `docs`, `feed`/`calc`, or LibreTranslate until you actually need them.
 

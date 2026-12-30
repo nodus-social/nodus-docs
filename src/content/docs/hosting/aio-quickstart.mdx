@@ -42,13 +42,9 @@ flowchart TD
        ls -la /var/run/docker.sock
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
-       # Rootful Podman (runs containers as root, binds 80/443 directly)
-       sudo systemctl enable --now podman.socket
-       ls -la /run/podman/podman.sock
-
-       # Rootless Podman (recommended when SELinux/unprivileged isolation matters)
+       # Enable user Podman API socket (recommended when SELinux/unprivileged isolation matters)
        systemctl --user enable --now podman.socket
        sudo loginctl enable-linger "$USER"
        ls -la "$XDG_RUNTIME_DIR/podman/podman.sock"
@@ -56,6 +52,13 @@ flowchart TD
        # Allow rootless containers to bind ports 80/443 (if using auto TLS)
        echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-nodus-ports.conf
        sudo sysctl --system
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       # Enable system Podman API socket (runs containers as root, binds 80/443 directly without sysctl)
+       sudo systemctl enable --now podman.socket
+       ls -la /run/podman/podman.sock
        ```
      </TabItem>
    </Tabs>
@@ -70,11 +73,18 @@ flowchart TD
        docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
        podman volume create nodus-aio-state
        podman volume create nodus-aio-sockets
        podman volume create nodus-aio-caddy
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo podman volume create nodus-aio-state
+       sudo podman volume create nodus-aio-sockets
+       sudo podman volume create nodus-aio-caddy
        ```
      </TabItem>
    </Tabs>
@@ -95,23 +105,9 @@ flowchart TD
          ghcr.io/nodus-social/nodus-aio:latest
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
-       # Rootful Podman (runs containers as root, binds 80/443 directly)
-       sudo podman run -d --name nodus-aio-master --restart unless-stopped \
-         --security-opt label=disable \
-         -p 127.0.0.1:8080:8080 \
-         -e DOCKER_SOCKET=/var/run/docker.sock \
-         -v /run/podman/podman.sock:/var/run/docker.sock:Z \
-         -v nodus-aio-state:/var/lib/nodus-aio:Z \
-         -v nodus-aio-sockets:/var/run/app:Z \
-         -v nodus-aio-caddy:/etc/caddy:Z \
-         ghcr.io/nodus-social/nodus-aio:latest
-
-       # Enable boot-time restarts for --restart policies (rootful)
-       sudo systemctl enable --now podman-restart.service
-
-       # Rootless Podman alternative (run as your unprivileged user)
+       # Run as your unprivileged user
        podman run -d --name nodus-aio-master --restart unless-stopped \
          --security-opt label=disable \
          -p 127.0.0.1:8080:8080 \
@@ -128,6 +124,25 @@ flowchart TD
 
        Docker's daemon handles `--restart unless-stopped` across reboots natively (no systemd unit needed). Podman is daemonless, so enabling `podman-restart.service` starts containers carrying `--restart` policies on boot—without using a Quadlet unit that could race against `nodus-aio`'s self-restart/self-update (`allow_master_self_update`).
      </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       # Run as root (binds 80/443 directly)
+       sudo podman run -d --name nodus-aio-master --restart unless-stopped \
+         --security-opt label=disable \
+         -p 127.0.0.1:8080:8080 \
+         -e DOCKER_SOCKET=/var/run/docker.sock \
+         -v /run/podman/podman.sock:/var/run/docker.sock:Z \
+         -v nodus-aio-state:/var/lib/nodus-aio:Z \
+         -v nodus-aio-sockets:/var/run/app:Z \
+         -v nodus-aio-caddy:/etc/caddy:Z \
+         ghcr.io/nodus-social/nodus-aio:latest
+
+       # Enable boot-time restarts for --restart policies (rootful)
+       sudo systemctl enable --now podman-restart.service
+       ```
+
+       Docker's daemon handles `--restart unless-stopped` across reboots natively (no systemd unit needed). Podman is daemonless, so enabling `podman-restart.service` starts containers carrying `--restart` policies on boot—without using a Quadlet unit that could race against `nodus-aio`'s self-restart/self-update (`allow_master_self_update`).
+     </TabItem>
    </Tabs>
 
 4. **Read the generated setup passphrase**
@@ -140,9 +155,14 @@ flowchart TD
        docker logs nodus-aio-master | grep passphrase
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
        podman logs nodus-aio-master | grep passphrase
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo podman logs nodus-aio-master | grep passphrase
        ```
      </TabItem>
    </Tabs>
@@ -254,7 +274,7 @@ Before major upgrades or host maintenance, back up three pieces together (`nodus
       tar czf "/dst/data-$TS.tar.gz" -C /src .
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     mkdir -p "$HOME/backups/nodus-aio"
     TS=$(date +%F-%H%M)
@@ -269,6 +289,24 @@ Before major upgrades or host maintenance, back up three pieces together (`nodus
 
     # 3. Uploaded media originals & app state
     podman run --rm -v nodus-aio-data:/src:ro,Z -v "$HOME/backups/nodus-aio:/dst:Z" alpine \
+      tar czf "/dst/data-$TS.tar.gz" -C /src .
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo mkdir -p /var/backups/nodus-aio
+    TS=$(date +%F-%H%M)
+
+    # 1. Logical Postgres dump
+    sudo podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+      | sudo tee "/var/backups/nodus-aio/db-$TS.dump" >/dev/null
+
+    # 2. Master config & TOKEN_ENC_KEY
+    sudo podman run --rm -v nodus-aio-state:/src:ro,Z -v /var/backups/nodus-aio:/dst:Z alpine \
+      tar czf "/dst/state-$TS.tar.gz" -C /src .
+
+    # 3. Uploaded media originals & app state
+    sudo podman run --rm -v nodus-aio-data:/src:ro,Z -v /var/backups/nodus-aio:/dst:Z alpine \
       tar czf "/dst/data-$TS.tar.gz" -C /src .
     ```
   </TabItem>

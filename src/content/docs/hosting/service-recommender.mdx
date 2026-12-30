@@ -62,16 +62,32 @@ Nodus's recommendation and discovery engine splits cleanly into two processes th
       ghcr.io/nodus-social/nodus-backend-calc:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     # Stateless feed service
     podman run -d --name nodus-feed --restart unless-stopped \
-      --env-file /etc/nodus/nodus.env \
+      --env-file "$HOME/nodus/nodus.env" \
       -e NODUS_BIND=0.0.0.0:3000 \
       ghcr.io/nodus-social/nodus-backend-feed:main
 
     # Compute worker with shared RedisBudget (safe to scale >1 replica)
     podman run -d --name nodus-calc --restart unless-stopped \
+      --env-file "$HOME/nodus/nodus.env" \
+      -e REDIS_URL=redis://valkey:6379 \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3103 \
+      ghcr.io/nodus-social/nodus-backend-calc:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Stateless feed service
+    sudo podman run -d --name nodus-feed --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_BIND=0.0.0.0:3000 \
+      ghcr.io/nodus-social/nodus-backend-feed:main
+
+    # Compute worker with shared RedisBudget (safe to scale >1 replica)
+    sudo podman run -d --name nodus-calc --restart unless-stopped \
       --env-file /etc/nodus/nodus.env \
       -e REDIS_URL=redis://valkey:6379 \
       -e NODUS_TELEMETRY_BIND=127.0.0.1:3103 \

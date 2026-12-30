@@ -39,9 +39,19 @@ Run **exactly 1 replica** of `nodus-docs`. Because live leases are stored in pro
       ghcr.io/nodus-social/nodus-backend-docs:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     podman run -d --name nodus-docs --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3006 \
+      -e NODUS_DOCS_GRPC_BIND=0.0.0.0:3007 \
+      -e NODUS_DOCS_ARCHIVE_DIR=/var/lib/nodus/openapi-archive \
+      -v docs-archive:/var/lib/nodus/openapi-archive:Z \
+      ghcr.io/nodus-social/nodus-backend-docs:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman run -d --name nodus-docs --restart unless-stopped \
       -e NODUS_BIND=0.0.0.0:3006 \
       -e NODUS_DOCS_GRPC_BIND=0.0.0.0:3007 \
       -e NODUS_DOCS_ARCHIVE_DIR=/var/lib/nodus/openapi-archive \

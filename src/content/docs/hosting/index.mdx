@@ -7,10 +7,10 @@ import { Card, CardGrid, Aside } from "@astrojs/starlight/components";
 
 Nodus ships the exact same Rust binaries and PostgreSQL schema across every deployment shape. Whether you are running a personal instance on a single VPS or operating a multi-replica community behind Caddy and Valkey, you are choosing **how the roles are packaged, isolated, and supervised**, not a different implementation or database format.
 
-This chapter helps you pick a topology that fits your team, hardware, runtime preference (Docker, Podman, or native Linux), and failure-isolation needs before you provision DNS, TLS, and PostgreSQL.
+This chapter helps you pick a topology that fits your team, hardware, runtime preference (Docker, rootless Podman, rootful Podman, or native Linux), and failure-isolation needs before you provision DNS, TLS, and PostgreSQL.
 
-<Aside type="tip" title="Docker and Podman tabs stay synced site-wide">
-  Every container command in Book 2 provides **Docker** and **Podman** tabs synced via `syncKey="container-runtime"`. Pick your preferred runtime once and every command snippet updates automatically across pages.
+<Aside type="tip" title="Runtime tabs stay synced site-wide">
+  Every container command in Book 2 provides **Docker**, **Podman (Rootless)**, and **Podman (Rootful)** tabs synced via `syncKey="container-runtime"`. Pick your preferred runtime once and every command snippet updates automatically across pages.
 </Aside>
 
 ## Compare the Three Deployment Shapes
@@ -19,7 +19,7 @@ This chapter helps you pick a topology that fits your team, hardware, runtime pr
 | --- | --- | --- | --- |
 | **Target operator** | Solo self-hoster | Teams, community & large instances | Bare-metal, VM & LXC operators |
 | **Orchestration** | `ghcr.io/nodus-social/nodus-aio` master container over Docker/Podman socket | `compose.yml` (Docker / `podman compose`) or native Podman systemd Quadlets | `/usr/local/bin/nodus <role>` (or per-role binaries) under `systemd` |
-| **Rootless & SELinux** | Works with rootless `podman.socket` (`DOCKER_SOCKET` + `:Z` / `label=disable`) | First-class rootless Podman Quadlets (`podman unshare chown` for UID `10001`, `:Z` mounts) | Native unprivileged `nodus` system user + systemd sandboxing (`ProtectSystem=strict`) |
+| **Rootless & SELinux** | Works with rootless (`$XDG_RUNTIME_DIR/podman/podman.sock`) and rootful (`/run/podman/podman.sock`) Podman (`DOCKER_SOCKET` + `:Z` / `label=disable`) | First-class rootless (`podman unshare chown`, `:Z`) and rootful (`/run/podman`, `:Z`) Podman Quadlets | Native unprivileged `nodus` system user + systemd sandboxing (`ProtectSystem=strict`) |
 | **Ingress** | Managed Caddy container over Unix sockets in `/var/run/app` | Reverse proxy (Caddy) routing to HTTP/SSE/WS listeners | Host Caddy (or edge LXC proxy) forwarding to TCP ports or Unix sockets |
 | **Failure domains** | Per-role sibling containers supervised by one wizard | Independent restart policies, replicas, networks, and CPU/RAM caps | Per-unit `Restart=`, `ReadWritePaths=`, `MemoryMax=`, and `CPUQuota=` |
 | **Upgrades** | Wizard **Pull updates & restart** (`POST /api/stack/update`) | Rolling pull + `--migrate-only` + atomic `nodus-web` swap | Binary swap + `systemctl restart` per unit |

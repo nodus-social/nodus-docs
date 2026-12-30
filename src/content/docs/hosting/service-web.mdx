@@ -42,10 +42,24 @@ Because `nodus-web` is tiny and has no DB credentials, placing it on a dedicated
       ghcr.io/nodus-social/nodus-web:main
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     # Run standalone rootless Podman nodus-web container
     podman run -d --name nodus-web --restart unless-stopped \
+      -p 127.0.0.1:8080:8080 \
+      -e NODUS_LISTEN=0.0.0.0:8080 \
+      -e NODUS_ASSET_DIR=/srv/nodus \
+      -e NODUS_INSTANCE_HOST=nodus.example \
+      -e NODUS_BASE_URL=https://nodus.example \
+      -e NODUS_HYDRATE_URL=http://backend.internal:3000 \
+      -e NODUS_TRY_HYDRATE=1 \
+      ghcr.io/nodus-social/nodus-web:main
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Run standalone rootful Podman nodus-web container
+    sudo podman run -d --name nodus-web --restart unless-stopped \
       -p 127.0.0.1:8080:8080 \
       -e NODUS_LISTEN=0.0.0.0:8080 \
       -e NODUS_ASSET_DIR=/srv/nodus \
@@ -85,7 +99,7 @@ Key variables: `NODUS_LISTEN` (`127.0.0.1:8080`), `NODUS_ASSET_DIR` (`/srv/nodus
 - **Proxied endpoints:** `/status`, `/unlock`, `/lock`, `/config`, `/preflight`, `/stack/{start|stop|update}`, `/master/{restart|update}`, and `/logs/{role}`.
 - **Caddy ordering requirement:** Route `/api/admin/aio/*` to `nodus-web-server` **ahead** of the `/api/*` catch-all routed to `nodus-api`:
 
-```caddy
+```text
 handle /api/admin/aio/* {
     reverse_proxy unix//var/run/app/shell.sock
 }

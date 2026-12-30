@@ -35,15 +35,27 @@ Quick fleet probe and log inspection:
     curl -fsS http://127.0.0.1:3000/readyz
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
     # Check container health statuses
-    podman compose -f /etc/nodus/compose.yml ps
+    podman compose -f "$HOME/nodus/compose.yml" ps
 
     # Tail recent logs from api, media, and sync-provider
-    podman compose -f /etc/nodus/compose.yml logs --tail=80 api media sync-provider
+    podman compose -f "$HOME/nodus/compose.yml" logs --tail=80 api media sync-provider
 
-    # Probe HTTP health endpoints directly (or journalctl -u nodus-api for Quadlets)
+    # Probe HTTP health endpoints directly (or journalctl --user -u nodus-api for rootless Quadlets)
+    curl -fsS http://127.0.0.1:3000/readyz
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    # Check container health statuses
+    sudo podman compose -f /etc/nodus/compose.yml ps
+
+    # Tail recent logs from api, media, and sync-provider
+    sudo podman compose -f /etc/nodus/compose.yml logs --tail=80 api media sync-provider
+
+    # Probe HTTP health endpoints directly (or sudo journalctl -u nodus-api for rootful Quadlets)
     curl -fsS http://127.0.0.1:3000/readyz
     ```
   </TabItem>
@@ -93,11 +105,19 @@ Back up three things together — losing any one leaves a partial restore:
        find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
        ```
      </TabItem>
-     <TabItem label="Podman">
+     <TabItem label="Podman (Rootless)">
        ```sh
-       podman compose -f /etc/nodus/compose.yml exec -T postgres \
-         pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F).dump"
-       find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
+       mkdir -p "$HOME/backups"
+       podman compose -f "$HOME/nodus/compose.yml" exec -T postgres \
+         pg_dump -U nodus -Fc nodus > "$HOME/backups/nodus-$(date +%F).dump"
+       find "$HOME/backups" -name 'nodus-*.dump' -mtime +14 -delete
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo podman compose -f /etc/nodus/compose.yml exec -T postgres \
+         pg_dump -U nodus -Fc nodus | sudo tee "/var/backups/nodus-$(date +%F).dump" >/dev/null
+       sudo find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
        ```
      </TabItem>
    </Tabs>
@@ -115,9 +135,15 @@ After running upgrades or a [BlurHash recompute pass](../operations/#4-recomputi
       "SELECT COUNT(*) AS missing_preview FROM media WHERE quarantine_state <> 'quarantined' AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') AND (blurhash IS NULL OR width IS NULL OR height IS NULL);"
     ```
   </TabItem>
-  <TabItem label="Podman">
+  <TabItem label="Podman (Rootless)">
     ```sh
-    podman compose -f /etc/nodus/compose.yml exec -T postgres psql -U nodus -d nodus -c \
+    podman compose -f "$HOME/nodus/compose.yml" exec -T postgres psql -U nodus -d nodus -c \
+      "SELECT COUNT(*) AS missing_preview FROM media WHERE quarantine_state <> 'quarantined' AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') AND (blurhash IS NULL OR width IS NULL OR height IS NULL);"
+    ```
+  </TabItem>
+  <TabItem label="Podman (Rootful)">
+    ```sh
+    sudo podman compose -f /etc/nodus/compose.yml exec -T postgres psql -U nodus -d nodus -c \
       "SELECT COUNT(*) AS missing_preview FROM media WHERE quarantine_state <> 'quarantined' AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') AND (blurhash IS NULL OR width IS NULL OR height IS NULL);"
     ```
   </TabItem>

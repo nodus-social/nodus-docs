@@ -63,33 +63,9 @@ flowchart TD
      </TabItem>
    </Tabs>
 
-2. **Create or auto-bootstrap the master-mounted named volumes**
+2. **Start `nodus-aio-master` bound strictly to loopback**
 
-   By default (`auto_create_volumes: true`), `nodus-aio-master` automatically checks for missing named volumes on boot using the container engine socket, creates them, and performs a self-replace attaching them before starting the wizard. Creating the three master-mounted volumes explicitly is optional, and recommended when you want to pin custom volume names or pre-provision labels:
-
-   <Tabs syncKey="container-runtime">
-     <TabItem label="Docker">
-       ```sh
-       docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
-       ```
-     </TabItem>
-     <TabItem label="Podman (Rootless)">
-       ```sh
-       podman volume create nodus-aio-state
-       podman volume create nodus-aio-sockets
-       podman volume create nodus-aio-caddy
-       ```
-     </TabItem>
-     <TabItem label="Podman (Rootful)">
-       ```sh
-       sudo podman volume create nodus-aio-state
-       sudo podman volume create nodus-aio-sockets
-       sudo podman volume create nodus-aio-caddy
-       ```
-     </TabItem>
-   </Tabs>
-
-3. **Start `nodus-aio-master` bound strictly to loopback**
+   You only need to mount the container engine socket. On first boot, `nodus-aio-master` automatically creates `nodus-aio-state`, `nodus-aio-sockets`, and `nodus-aio-caddy`, then spawns a short-lived `nodus-aio-updater` container to self-replace with those volumes attached (and creates the remaining stack volumes when starting managed roles). Set `NODUS_AIO_AUTO_BOOTSTRAP=false` if you prefer to pre-mount custom volumes yourself.
 
    On SELinux-enforcing hosts (Fedora, RHEL, Rocky, Alma), Podman requires either `:Z` on bind mounts or `--security-opt label=disable` so the master container can connect to the host's `podman.socket` label.
 
@@ -99,9 +75,6 @@ flowchart TD
        docker run -d --name nodus-aio-master --restart unless-stopped \
          -p 127.0.0.1:8080:8080 \
          -v /var/run/docker.sock:/var/run/docker.sock \
-         -v nodus-aio-state:/var/lib/nodus-aio \
-         -v nodus-aio-sockets:/var/run/app \
-         -v nodus-aio-caddy:/etc/caddy \
          ghcr.io/nodus-social/nodus-aio:latest
        ```
      </TabItem>
@@ -113,9 +86,6 @@ flowchart TD
          -p 127.0.0.1:8080:8080 \
          -e DOCKER_SOCKET=/var/run/docker.sock \
          -v "$XDG_RUNTIME_DIR/podman/podman.sock:/var/run/docker.sock:Z" \
-         -v nodus-aio-state:/var/lib/nodus-aio:Z \
-         -v nodus-aio-sockets:/var/run/app:Z \
-         -v nodus-aio-caddy:/etc/caddy:Z \
          ghcr.io/nodus-social/nodus-aio:latest
 
        # Enable boot-time restarts for --restart policies (rootless)
@@ -132,9 +102,6 @@ flowchart TD
          -p 127.0.0.1:8080:8080 \
          -e DOCKER_SOCKET=/var/run/docker.sock \
          -v /run/podman/podman.sock:/var/run/docker.sock:Z \
-         -v nodus-aio-state:/var/lib/nodus-aio:Z \
-         -v nodus-aio-sockets:/var/run/app:Z \
-         -v nodus-aio-caddy:/etc/caddy:Z \
          ghcr.io/nodus-social/nodus-aio:latest
 
        # Enable boot-time restarts for --restart policies (rootful)
@@ -145,9 +112,9 @@ flowchart TD
      </TabItem>
    </Tabs>
 
-4. **Read the generated setup passphrase**
+3. **Read the generated setup passphrase**
 
-   The passphrase is written once to `/var/lib/nodus-aio/passphrase` inside `nodus-aio-state` and printed on first boot:
+   After giving `nodus-aio-master` a few seconds to bootstrap its volumes and restart on first boot, the passphrase is written once to `/var/lib/nodus-aio/passphrase` inside `nodus-aio-state` and printed in the replacement container's logs:
 
    <Tabs syncKey="container-runtime">
      <TabItem label="Docker">
@@ -167,7 +134,7 @@ flowchart TD
      </TabItem>
    </Tabs>
 
-5. **Tunnel to the wizard (if installing on a remote server)**
+4. **Tunnel to the wizard (if installing on a remote server)**
 
    From your workstation, forward local port `8080` to the server's loopback interface:
 
@@ -177,7 +144,7 @@ flowchart TD
 
    Open `http://127.0.0.1:8080` in your browser and unlock with the passphrase. Sessions live in master memory (`HttpOnly; SameSite=Strict` cookie), so you will unlock again after restarting `nodus-aio-master`.
 
-6. **Configure domain, TLS mode, and bootstrap admin**
+5. **Configure domain, TLS mode, and bootstrap admin**
 
    Fill in:
    - **Domain** (e.g. `nodus.example`) and **public base URL** (e.g. `https://nodus.example`).
@@ -329,7 +296,7 @@ The wizard UI talks to a local JSON API on port `8080`. All endpoints except `/a
 | `GET /api/logs/{role}?tail=200` | Read stdout + stderr logs for a managed role |
 
 - **Upgrading sibling roles:** Click **Pull updates & restart** in the wizard (or `POST /api/stack/update`). If `nodus-aio-master` sees any managed container with an older `nodus.aio.revision` label, `GET /api/status` sets `outdated_stack: true` and the update replaces it with the current per-role layout.
-- **Upgrading `nodus-aio-master`:** Pull the new master image and recreate the container reusing the exact same three volumes (`nodus-aio-state`, `nodus-aio-sockets`, `nodus-aio-caddy`). Recreating the master leaves running sibling containers untouched.
+- **Upgrading `nodus-aio-master`:** Click **Update Master Image** in the wizard or `/admin/aio` (`POST /api/master/update`), or pull the new master image and recreate the container using the same socket-only command above (auto-bootstrap automatically reattaches the existing `nodus-aio-state`, `nodus-aio-sockets`, and `nodus-aio-caddy` volumes). Recreating the master leaves running sibling containers untouched.
 - **Rollback:** Pin your previous image tag (e.g. `v0.x.y`) in the wizard's **Image tag** field and click **Pull updates & restart**. If a major schema change requires database rollback, restore `db-$TS.dump` with `pg_restore --clean --if-exists`.
 
 ## When to Graduate to Path 2 (Multi-Role Compose / Quadlet)

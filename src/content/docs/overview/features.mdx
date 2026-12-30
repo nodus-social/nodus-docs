@@ -56,11 +56,13 @@ During a break, you check in on a community event unfolding on another server an
     backend multiplexes all viewers onto **one shared WebSocket per active
     host**, propagating remote deletions cleanly over SSE `event: delete`.
   </Card>
-  <Card title="Groups & Media Libraries" icon="list-format">
+  <Card title="Groups & Reading Libraries" icon="list-format">
     Organize topic-focused spaces with feed groups (`0093_feed_groups.sql`),
     trace conversations through the boost graph (`0094_status_boost_graph.sql`),
-    and curate saved assets inside personal media libraries
-    (`0072_library.sql`).
+    and publish ordered reading lists with the `libraries` feature
+    (`0072_library.sql`). The old local media library ("Your Pictures",
+    `/api/v1/media/library`) is removed for now; uploads remain direct at
+    `POST /api/v1/media` / `POST /api/v2/media`.
   </Card>
   <Card title="Piece-Based HTML-Safe Translation" icon="translate">
     Tap *Translate* on a post in another language containing mentions, hashtags,

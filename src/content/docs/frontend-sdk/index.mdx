@@ -34,7 +34,7 @@ Splitting the client stack into separate crates is not ceremony — it prevents 
 | Layer | Owns | Explicitly Does Not Own |
 | --- | --- | --- |
 | `nodus-backend` | Capabilities, SQL filters/sorts, `offset:` cursors, OAuth/OIDC, federation, translations | UI layout, client reveal toggles, scroll restoration |
-| `nodus-protocol` | Canonical Nodus HTTP/SSE/WS wire DTOs, `Feature` bitset (72 names), `Transport` traits | Observable UI state, browser storage, DOM APIs |
+| `nodus-protocol` | Canonical Nodus HTTP/SSE/WS wire DTOs, `Feature` bitset (71 names), `Transport` traits | Observable UI state, browser storage, DOM APIs |
 | `nodus-sdk` | `AppState`, `Command`, `LinkedChunk`, LRU limits, `SendQueue`, `SyncService`, dedup | `web_sys`, `reqwest`, Leptos signals, CSS classes |
 | `nodus-web` | Leptos routes, `#nodus-page` islands, `WebPersistence`, `Memo::new` bridges, `nodus-ui` | Direct `nodus-mastodon` calls, scoring math, uncached fetches |
 
@@ -50,7 +50,7 @@ Depending on your role, you only need to touch the layer that matches your probl
 
 <CardGrid>
   <Card title="Calling HTTP / SSE Directly" icon="rocket">
-    Read `GET /api/v1/meta` for the 72-name capability contract, paginate profiles and graphs by `10` with SQL-backed filters, and consume `/api/v1/streaming` over SSE.
+    Read `GET /api/v1/meta` for the 71-name capability contract, paginate profiles and graphs by `10` with SQL-backed filters, and consume `/api/v1/streaming` over SSE.
   </Card>
   <Card title="Integrating Mastodon / Misskey Apps" icon="puzzle">
     Existing Mastodon clients (Elk, Phanpy, Tusky, Ice Cubes) work out of the box. Nodus extends responses additively while `nodus-docs` aggregates live OpenAPI 3.1 specs over gRPC.

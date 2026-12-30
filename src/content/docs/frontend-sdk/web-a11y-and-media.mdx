@@ -106,7 +106,7 @@ RUSTFLAGS="-D warnings" cargo clippy -p nodus-web-client --target wasm32-unknown
 
 Across these nine chapters, you have traced the full client stack:
 
-- **Wire APIs:** `/api/v1/meta` (72 capabilities), SQL-filtered `limit=10` endpoints, additive Mastodon/Misskey compatibility, SSE streaming, and `nodus-docs` gRPC OpenAPI aggregation.
+- **Wire APIs:** `/api/v1/meta` (71 capabilities), SQL-filtered `limit=10` endpoints, additive Mastodon/Misskey compatibility, SSE streaming, and `nodus-docs` gRPC OpenAPI aggregation.
 - **`nodus-sdk`:** Nodus-first `nodus-protocol` core, thin optional compatibility adapters, `Sdk<I, P, C>` with the 33-method `InstanceApi`, `LinkedChunk` timelines, LRU caches, `VersionedPersistence<BrowserPersistence>`, offline `SendQueue`, `SyncService`, and `WeakSdk` sinks.
 - **`nodus-web`:** Core-first SSR with `#nodus-page` JSON islands, 0 ms warm prefetching with `NAV_SEQ` cancellation, zero passive loading banners, `Memo::new` mobile performance, natural aspect-ratio framing, persistent `wasm32` sensitivity reveals, and keyboard-first accessibility.
 

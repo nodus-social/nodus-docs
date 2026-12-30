@@ -11,7 +11,7 @@ import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
 Early Fediverse SDKs treat Mastodon as the universal model and bolt extensions onto the side. Nodus explicitly **inverted** that hierarchy:
 
-- **`nodus-protocol` is the canonical source of truth.** It owns the 72-variant `Feature` vocabulary, `/api/v1/meta` capability negotiation, batching, state sync (`sync_root`, `sync_diff`), typed events, and **one** shared REST/WS/SSE implementation (`NodusInstance<T>` over `Transport`).
+- **`nodus-protocol` is the canonical source of truth.** It owns the 71-variant `Feature` vocabulary, `/api/v1/meta` capability negotiation, batching, state sync (`sync_root`, `sync_diff`), typed events, and **one** shared REST/WS/SSE implementation (`NodusInstance<T>` over `Transport`).
 - **`nodus-mastodon` and `nodus-misskey` are thin optional compatibility adapters** (`default = ["mastodon", "misskey"]`). They reuse `nodus-protocol::rest` (`Token`, retry constants, body limits, `Transport`) and only sanitize Nodus-only parameters or translate dialect quirks (such as Misskey's `POST /api/*` body token `i`).
 - **Zero `nodus-mastodon` references in `web/`.** The browser client imports `nodus-protocol` and `nodus-client-sdk` directly — yet seamlessly connects to Nodus, Mastodon, and Misskey instances through `AnyInstance<T>`.
 
@@ -38,7 +38,7 @@ Every crate in `sdk/crates/` exists for one distinct reason to change:
 | --- | --- | --- |
 | `nodus-shared` | Wire types shared across the SDK and backend (`Meta`, `CONTRACT_VERSION`, and protocol DTOs) | Pure data, zero I/O |
 | `nodus-client-core` | Canonical domain model (`Status`, `Account`, `Page`, `LocalId`), `InstanceApi`, `SyncApi`, `Streaming`, profile query models, compact DOD index entries | `serde`, `url`, `thiserror` |
-| `nodus-protocol` | Canonical Nodus client, `Feature` (72 variants), `ActiveFeatures(u128/bitfield)`, baseline matrix, `batch`, `state_sync`, `events`, `NodusInstance<T>` | Default features empty; opt into `native` or `wasm` |
+| `nodus-protocol` | Canonical Nodus client, `Feature` (71 variants), `ActiveFeatures(u128/bitfield)`, baseline matrix, `batch`, `state_sync`, `events`, `NodusInstance<T>` | Default features empty; opt into `native` or `wasm` |
 | `nodus-mastodon` | Thin `MastodonInstance<T>` adapter sanitizing Nodus-only params with local DOD filter/sort fallback | Optional via `feature = "mastodon"` |
 | `nodus-misskey` | Thin `MisskeyInstance<T>` adapter over `nodus-protocol::rest` | Optional via `feature = "misskey"` |
 | `nodus-persist` | `Persistence` trait, `CacheKey` (8 variants), `MemoryPersistence`, `VersionedPersistence<P>` | Bytes-only port, no HTTP |

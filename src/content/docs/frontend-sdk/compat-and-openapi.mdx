@@ -46,7 +46,7 @@ Misskey's wire protocol differs noticeably from Mastodon's (every endpoint is `P
 | `wss://{host}/streaming` public channels | Shared single outbound WS per host (`remote_stream.rs`) ingested into Postgres | `GET /api/v1/streaming` / live remote timeline views |
 | Rich actor metadata (`avatarDecorations`, `roles`, `isCat`) | Stored in protocol-neutral account columns and emitted additively | `Account` DTO & `nodus-protocol` |
 | MiAuth login | Handled in `crates/api/src/miauth.rs` alongside standard OAuth 2.1 | Token verification & session store |
-| Capability probing | Probed baseline matrix (`sdk/crates/nodus/src/baseline/decision.rs`) decides all 72 features across `[nodus, mastodon, misskey]` | `ActiveFeatures` bitset |
+| Capability probing | Probed baseline matrix (`sdk/crates/nodus/src/baseline/decision.rs`) decides all 71 features across `[nodus, mastodon, misskey]` | `ActiveFeatures` bitset |
 
 ### Probed Baseline Matrix (Mastodon vs. Misskey vs. Nodus)
 
@@ -55,7 +55,7 @@ Because upstream Mastodon and Misskey do not expose `/api/v1/meta`, `nodus-proto
 - **HTTP `404`** means **absent**.
 - **HTTP `401` / `403`** means **present but refused** (calling a `403` absent hides real UI from authorized staff!).
 - **HTTP `200` / `204` / `400` / `422`** means **present**.
-- **Nodus** never uses the probed fallback — it publishes its exact 72-name list unconditionally via `/api/v1/meta`.
+- **Nodus** never uses the probed fallback — it publishes its exact 71-name list unconditionally via `/api/v1/meta`.
 
 <Aside type="note" title="Known Gap: Misskey Staff Roles">
   On Misskey, `/api/i` exposes `isAdmin` / `isModerator`. The current `nodus-web` role reader handles Nodus (`staff_role`) and Mastodon (`role`) and intentionally **fails closed** (draws no staff rail doors) for Misskey sessions until `/api/i` parsing is wired in.

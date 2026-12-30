@@ -43,29 +43,24 @@ This cookbook walks through building a third-party Nodus, Mastodon, or Misskey c
 
 ## 2. Initialize Against Nodus, Mastodon, or Misskey
 
-Use `Probe` / `Protocol` to detect which dialect an instance speaks, then construct **one** `Sdk<AnyInstance<T>, D, P, C>`.
+Use `Probe` / `Protocol` to detect which dialect an instance speaks, then construct **one** `Sdk<AnyInstance<T>, P, C>`.
 
 ```rust
 use std::rc::Rc;
 use nodus_client_sdk::core::Instance;
 use nodus_client_sdk::{
     AnyInstance, MemoryPersistence, Protocol, ReqwestTransport, Sdk, SystemClock,
-    discovery::DiscoveryClient,
 };
 
 fn build_sdk(
     host: &str,
     protocol: Protocol,
     access_token: String,
-    discovery_base: &str,
-) -> Result<Rc<Sdk<AnyInstance<ReqwestTransport>, DiscoveryClient, MemoryPersistence, SystemClock>>, Box<dyn std::error::Error>> {
+) -> Result<Rc<Sdk<AnyInstance<ReqwestTransport>, MemoryPersistence, SystemClock>>, Box<dyn std::error::Error>> {
     let instance = Instance::parse(host)?;
     let transport = ReqwestTransport::new()?;
     let api = AnyInstance::for_protocol(protocol, &instance, access_token, transport);
-
-    // Replace DiscoveryClient with a no-op double if you only want instance timelines.
-    let discovery = DiscoveryClient::new(discovery_base)?;
-    let sdk = Sdk::new(api, discovery, MemoryPersistence::new(), SystemClock);
+    let sdk = Sdk::new(api, MemoryPersistence::new(), SystemClock);
     Ok(Rc::new(sdk))
 }
 ```
@@ -95,7 +90,7 @@ fn can_use_server_profile_filters(protocol: nodus_client_sdk::Protocol) -> bool 
 }
 ```
 
-Because `nodus-protocol` tracks all 75 features in a `Copy` bitset (`ActiveFeatures`), capability checks are zero-allocation branch checks.
+Because `nodus-protocol` tracks all 72 features in a `Copy` bitset (`ActiveFeatures`), capability checks are zero-allocation branch checks.
 
 ## 4. OAuth Sign-In and Real Server-Side Sign-Out
 
@@ -107,13 +102,12 @@ Because `nodus-protocol` tracks all 75 features in a `Copy` bitset (`ActiveFeatu
 </Steps>
 
 ```rust
-async fn full_sign_out<I, D, P, C>(
-    sdk: &Sdk<I, D, P, C>,
+async fn full_sign_out<I, P, C>(
+    sdk: &Sdk<I, P, C>,
     revoke_on_server: impl std::future::Future<Output = ()>,
-) -> Result<(), nodus_client_sdk::SdkError<I::Error, D::Error>>
+) -> Result<(), nodus_client_sdk::SdkError<I::Error>>
 where
     I: nodus_client_sdk::InstanceApi,
-    D: nodus_client_sdk::Discovery,
     P: nodus_client_sdk::Persistence,
     C: nodus_client_sdk::Clock,
 {

@@ -13,7 +13,7 @@ Rather than sniffing server version strings or hardcoding hostnames, clients rea
 
 - **`contract`**: the current wire version (`CONTRACT_VERSION`, echoed by clients in `X-Contract-Version`).
 - **`min_contract`**: the oldest contract version this server still accepts. If a client is older, the server answers `426 client_too_old` (surfaced as `SdkError::ClientTooOld`).
-- **`features`**: the authoritative list of **75** capability names matching `meta::FEATURES` (`crates/api/src/meta.rs`) and `nodus_protocol::Feature::ALL` (`sdk/crates/nodus/src/feature.rs`) identically — enforced in CI by `the_published_vocabulary_is_the_sdk_vocabulary`.
+- **`features`**: the authoritative list of **72** capability names matching `meta::FEATURES` (`crates/api/src/meta.rs`) and `nodus_protocol::Feature::ALL` (`sdk/crates/nodus/src/feature.rs`) identically — enforced in CI by `the_published_vocabulary_is_the_sdk_vocabulary`.
 
 ```json
 {
@@ -33,21 +33,18 @@ Rather than sniffing server version strings or hardcoding hostnames, clients rea
     "pages",
     "style_public",
     "push",
-    "attendance",
-    "feed_accounts",
-    "events",
-    "sync_token"
+    "attendance"
   ]
 }
 ```
 
 <Aside type="caution" title="Historical Caddy /api/v1/meta Trap">
-  The legacy (now retired) `nodus-feed` service answered `/api/v1/meta` with only 3 names (`feed_accounts`, `events`, `sync_token`), whereas `nodus-api` answers with all 75 names. Always ensure `/api/v1/meta` routes to `nodus-api` and remove any legacy `@feed` proxy matcher. See [Multi-Role & Ingress](../../hosting/multi-role/).
+  The legacy `nodus-feed` service is retired and its Caddy matchers are removed; it once answered `/api/v1/meta` with only 3 retired names, whereas `nodus-api` answers with all 72 active names. Every active ingress routes `/api/*` (including `/api/v1/meta` and `/api/v1/sync/ws`) to `nodus-api`. See [Multi-Role & Ingress](../../hosting/multi-role/).
 </Aside>
 
 ### How Unknown Capabilities Behave
 
-- `Feature` is a closed `#[repr(u8)]` enum (`Feature::COUNT = 75`) packed into a `Copy` bitset (`ActiveFeatures`).
+- `Feature` is a closed `#[repr(u8)]` enum (`Feature::COUNT = 72`) packed into a `Copy` bitset (`ActiveFeatures`).
 - Any newer name a server emits that an older client does not recognize is kept in `Capabilities::unknown` instead of failing deserialization.
 - A `404` or `501` on a verb whose feature bit is `false` maps to `Error::UnsupportedCapability { feature, verb }` (graceful degradation). A `404` on a **supported** feature stays `Error::Status` so real backend regressions surface loudly.
 

@@ -1,18 +1,17 @@
 ---
 title: "2.2 Ports, State Machine, Caching & Sync"
-description: Deep dive into Sdk<I, D, P, C>, the 33-method InstanceApi, AppState & Command transitions, LinkedChunk, LRU caching, VersionedPersistence, SendQueue, SyncService, and in-flight dedup.
+description: Deep dive into Sdk<I, P, C>, the 33-method InstanceApi, AppState & Command transitions, LinkedChunk, LRU caching, VersionedPersistence, SendQueue, SyncService, and in-flight dedup.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-Everything `nodus-sdk` does is expressed through four generic ports, one optional streaming trait, one observable `AppState` tree, and one synchronous mutation enum (`Command`). Because no port exposes `reqwest`, `gloo-net`, or `web-sys`, the exact same state machine runs in `wasm32` browsers, native daemons, and deterministic unit tests.
+Everything `nodus-sdk` does is expressed through three generic ports, one optional streaming trait, one observable `AppState` tree, and one synchronous mutation enum (`Command`). Because no port exposes `reqwest`, `gloo-net`, or `web-sys`, the exact same state machine runs in `wasm32` browsers, native daemons, and deterministic unit tests.
 
-## The Four Generic Ports (`Sdk<I, D, P, C>`) + `Streaming`
+## The Three Generic Ports (`Sdk<I, P, C>`) + `Streaming`
 
 ```rust
-pub struct Sdk<I, D, P, C> {
+pub struct Sdk<I, P, C> {
     pub(crate) instance: I,     // I: InstanceApi — user's data plane
-    discovery: D,               // D: Discovery   — recommendation plane
     pub(crate) persistence: P,  // P: Persistence — byte cache by CacheKey
     pub(crate) clock: C,        // C: Clock       — injectable time
     pub(crate) state: AppState,
@@ -23,13 +22,12 @@ pub struct Sdk<I, D, P, C> {
 | Port | Generic Param | Current Surface | Browser (`wasm32`) | Native / Tests |
 | --- | --- | --- | --- | --- |
 | `InstanceApi` | `I` | **33 methods** (32 required + 1 default) | `NodusBrowserInstance` / `AnyInstance<GlooTransport>` | `NodusHttpInstance` / `AnyInstance<ReqwestTransport>` / scripted fake |
-| `Discovery` | `D` | **7 methods** (`meta`, `feed`, `refresh`, `posts`, `send_events`, `me`, `set_sync`) | `BrowserDiscovery` | `DiscoveryClient` / fake |
 | `Persistence` | `P` | **4 methods** (`load`, `store`, `remove`, `clear`) over `Vec<u8>` | `WebPersistence` (`localStorage`) | `MemoryPersistence` / disk |
 | `Clock` | `C` | **1 method** (`now_unix_millis`) | `SystemClock` | `FixedClock` |
 | `Streaming` | *(separate trait)* | **1 method** (`subscribe(kind)`) | `EventSource` / WS sink via `WeakSdk` | Polling or omitted |
 
 <Aside type="note" title="Trait Evolution Since Early Docs">
-  Earlier design notes listed 13 `InstanceApi` methods and 5 `Discovery` methods. In the live codebase (`sdk/crates/client-core/src/api.rs` and `sdk/crates/state/src/discovery.rs`), `InstanceApi` now declares **33 methods** (adding saved posts, DMs, lists, mutes, blocks, preferences, filters, markers, announcements, directory, search, `account_lookup`, `account_followers`, `account_following`, `featured_tags`, `follow_requests`, `credential_account`, and a default-implemented `account_statuses_query`), and `Discovery` declares **7 methods** (adding `posts` and `me`).
+  Earlier design notes listed fewer methods. In the live codebase (`sdk/crates/client-core/src/api.rs`), `InstanceApi` declares **33 methods** (adding saved posts, DMs, lists, mutes, blocks, preferences, filters, markers, announcements, directory, search, `account_lookup`, `account_followers`, `account_following`, `featured_tags`, `follow_requests`, `credential_account`, and a default-implemented `account_statuses_query`).
 </Aside>
 
 ### Why `impl Future` Beats `Box<dyn Trait>`
@@ -38,7 +36,7 @@ Every async port method returns `impl Future<Output = Result<..., Self::Error>>`
 
 1. **Zero per-call heap allocation** and nameable concrete future types across both `wasm32` and native executors.
 2. **No `Send` leakage** onto browser futures — `gloo-net` and `web-sys` futures are single-threaded (`!Send`), and static generics let native callers keep `Send` while WASM callers stay `!Send`.
-3. **Associated `Error` types** keep error ownership clean: `InstanceApi::Error` and `Discovery::Error` are mapped to `SdkError::Instance` and `SdkError::Discovery` only at the SDK boundary.
+3. **Associated `Error` types** keep error ownership clean: `InstanceApi::Error` is mapped to `SdkError::Instance` only at the SDK boundary.
 4. **No `request(path, body)` escape hatch:** keeping operations typed prevents endpoint paths and vendor quirks from leaking back into UI components.
 
 `Streaming` is intentionally **not** a fifth generic parameter on `Sdk`: native sync workers poll, browsers stream, and unit tests do neither. A socket owner drives `Command::StreamChanged(StreamState)` and never hands the socket handle into `AppState`.
@@ -51,10 +49,7 @@ Every async port method returns `impl Future<Output = Result<..., Self::Error>>`
 AppState
 ├── capabilities: Handle<Capabilities>                       // /api/v1/meta or baseline
 ├── session:      Handle<Option<Session>>                    // host, id, acct, scopes (never token)
-├── sync:         Handle<Option<SyncConsent>>                // server-authoritative consent
 ├── stream:       Handle<StreamState>                        // Disconnected..Connected..Stopped
-├── feed:         Handle<FeedState>                          // AccountFeed + dismissed ids
-├── posts:        Handle<PostFeedState>                      // PostFeed items + cursor
 ├── timelines:    Handle<HashMap<TimelineKey, TimelinePage>> // LinkedChunk ids + GapTokens
 ├── pages:        Handle<HashMap<PageKind, PageEntry>>       // notifications, saved, DMs, search
 ├── paginators:   Handle<HashMap<PageKind, PaginationState>> // Idle / Loading / HitEnd / Error
@@ -88,7 +83,6 @@ stateDiagram-v2
 | Session & Capabilities | `SignedIn`, `SignedOut`, `CapabilitiesLoaded`, `SyncChanged`, `StreamChanged` | Account change bumps `session_epoch`; stale in-flight completions are dropped |
 | Timelines | `TimelineLoaded`, `TimelineHeadMerged`, `TimelineGapFilled`, `TimelineLivePrepended` | `TimelinePage` stores IDs + `GapToken`s only; bodies live in `statuses` |
 | Non-Timeline Pages | `PageLoaded`, `ConversationsUpserted`, `NotificationsUpserted`, `PageAccountDropped`, `PageStale`, `PaginationChanged` | Continuations only append when the returned cursor matches the held cursor |
-| Discovery | `FeedLoaded`, `FeedExtended`, `DismissItem`, `ClearFeed`, `PostsLoaded` | Client never re-sorts server order; `FeedState::visible()` only filters `dismissed` |
 | Outbox | `SendQueueUpdated` | Replaces FIFO queue and optimistic local echoes atomically |
 
 ## `LinkedChunk` Timelines & Bounded LRU Caches
@@ -104,7 +98,7 @@ Actual entity bodies (`Status`, `Account`) and pages are bounded by `CacheLimits
 
 ## `VersionedPersistence<BrowserPersistence>` (`nodus-sdk-cache:v1:`)
 
-`Persistence` transfers raw `Vec<u8>` blobs keyed by 8 coarse `CacheKey` variants:
+`Persistence` transfers raw `Vec<u8>` blobs keyed by 7 coarse `CacheKey` variants:
 
 - `Timeline { host, account_id, which, tag }`
 - `Statuses { host, account_id }`
@@ -113,7 +107,6 @@ Actual entity bodies (`Status`, `Account`) and pages are bounded by `CacheLimits
 - `Emoji { host }`
 - `Drafts { host, account_id }`
 - `SendQueue { host, account_id }`
-- `DiscoveryMeta`
 
 Every account-private key includes `account_id`, so two accounts on the same host can never warm-start from each other's cache. On the web, `BrowserPersistence` (`web/crates/web-client/src/state/bridge/persistence.rs`) wraps it in `VersionedPersistence<BrowserPersistence>`:
 
@@ -141,18 +134,17 @@ In `nodus-web`, browser `online` / `offline` events notify `SyncService::set_onl
 
 ### `WeakSdk` Stream Sinks & In-Flight Dedup
 
-- **`Sdk::downgrade(&rc_sdk)`** produces a `WeakSdk<I, D, P, C>` wrapping `std::rc::Weak<Sdk<...>>`. Browser SSE listeners, `online`/`offline` handlers, and timers store `WeakSdk` and upgrade per event, guaranteeing zero reference cycles when a session tears down.
+- **`Sdk::downgrade(&rc_sdk)`** produces a `WeakSdk<I, P, C>` wrapping `std::rc::Weak<Sdk<...>>`. Browser SSE listeners, `online`/`offline` handlers, and timers store `WeakSdk` and upgrade per event, guaranteeing zero reference cycles when a session tears down.
 - **SDK-owned in-flight deduplication:** `Sdk` tracks `in_flight_pages: RefCell<HashSet<(PageKind, Option<String>)>>` and `in_flight_timelines: RefCell<HashSet<(TimelineKey, Option<String>)>>`. If two mounted components or a scroll observer and a prefetch ask for the exact same page+cursor concurrently, only **one** HTTP request leaves the browser.
 
-## Error Taxonomy (`SdkError<I, D>`)
+## Error Taxonomy (`SdkError<I>`)
 
 `SdkError` preserves transport error types without forcing adapters to translate into an enum they do not own:
 
 | Variant | Plane | `is_discovery_only()` | UI Behaviour |
 | --- | --- | --- | --- |
 | `Instance(I)` | Data plane | `false` | Inline retry card in the affected timeline/view |
-| `Discovery(D)` | Discovery plane | `true` | Degrade Feed tab only; timelines keep rendering |
-| `ClientTooOld { server, min }` | Discovery plane | `true` | Show update banner; instance timelines unaffected |
+| `ClientTooOld { server, min }` | Capability negotiation | `false` | Show update banner; instance timelines unaffected |
 | `Persistence(PersistenceError)` | Local cache | `false` | Cold start on load; propagated loudly on `sign_out` |
 | `NotSignedIn` | Local guard | `false` | Redirect to `/sign-in` |
 

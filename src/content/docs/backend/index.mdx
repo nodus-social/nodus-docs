@@ -1,6 +1,6 @@
 ---
 title: 1.1 Backend Architecture Story
-description: How nodus-backend, nodus-server-sdk, and nodus-recommender divide server responsibilities, crates, and data ownership.
+description: How nodus-backend and nodus-server-sdk divide server responsibilities, crates, and data ownership.
 ---
 
 import { Aside, Card, CardGrid, FileTree } from "@astrojs/starlight/components";
@@ -9,11 +9,11 @@ Nodus does not put every server responsibility into one monolithic crate tree. I
 
 - **`server-sdk/` (`nodus-server-sdk`, edition 2024):** Shared ActivityPub core, HTTP signature verification, federation primitives, service-to-service authentication, extensions, and `crates/sync-protocol` (Nodus Sync Protocol v1 DTOs, SHA-256 reconciliation math, gap tracking, and the embedded `protocol.json` schema).
 - **`nodus-backend/` (edition 2021):** The instance server itself — Axum REST/streaming API, built-in OAuth 2.1 and custom OIDC auth, the single-seam PostgreSQL store and migrations (`0001`–`0097`), backfill workers, media transcoding, retention pruning, `propagator`, `sync-provider`, `sync-listener`, and the `nodus` umbrella binary.
-- **`recommender/` (`nodus-recommender`, edition 2024 — archived/retired):** The previous recommendation engine (`nodus-feeds` and `nodus-calculator`), temporarily retired from active builds and deployments pending the recommendation engine redesign.
+- **`recommender/` (`nodus-recommender`, edition 2024 — retired and removed):** The previous recommendation engine (`nodus-feeds` and `nodus-calculator`) is retired from active builds and deployments pending the recommendation engine redesign; see the archived chapters in Book 4 Chapter 7.
 
 ## Workspace Dependency Map
 
-The dependency flow is strictly one-way. Shared contracts live in `sdk/` and `server-sdk/`; `nodus-backend` and `recommender` consume those libraries without importing each other's internals or migrations.
+The dependency flow is strictly one-way. Shared contracts live in `sdk/` and `server-sdk/`; `nodus-backend` consumes those libraries without importing each other's internals or migrations.
 
 ```mermaid
 flowchart TD
@@ -22,8 +22,7 @@ flowchart TD
   STORE["nodus-backend: crates/store"]
   API["nodus-backend: crates/api & services"]
   NSP["sync-provider & sync-listener"]
-  REC["nodus-recommender (ed 2024, retired)"]
-  DB["PostgreSQL (separate schemas)"]
+  DB["PostgreSQL"]
 
   SDK --> PROTO
   SDK --> API
@@ -31,11 +30,10 @@ flowchart TD
   STORE --> API
   STORE --> NSP
   API --> DB
-  REC --> DB
 ```
 
 <Aside type="note" title="Independent Deployments">
-  `nodus-backend` and `nodus-recommender` are **independent deployments**, and `nodus-feed` / `nodus-calc` are currently **temporarily retired** pending the recommendation engine redesign. The instance server owns migrations `0001`–`0097` and runs as a complete federated Mastodon-compatible server on its own.
+  The instance server owns migrations `0001`–`0097` and runs as a complete federated Mastodon-compatible server on its own. The legacy recommender (`nodus-feed` / `nodus-calc`) is retired and removed from the active workspace.
 </Aside>
 
 ## Core Architectural Principles
@@ -43,7 +41,7 @@ flowchart TD
 Four rules explain almost every structural choice in the backend:
 
 1. **One SQL seam (`crates/store`).** Only `nodus-server-store` opens a `PgPool`, owns SQLx migrations, and writes SQL queries naming tables. Handlers, federation code, and auth logic call typed store functions.
-2. **Postgres as the durable queue.** Both `nodus-backend` and `nodus-recommender` avoid mandatory message brokers such as Kafka or RabbitMQ. Transactional queues (`federation_delivery` and `job` with `FOR UPDATE SKIP LOCKED`) commit atomically with the domain mutation that created them.
+2. **Postgres as the durable queue.** `nodus-backend` avoids mandatory message brokers such as Kafka or RabbitMQ. Transactional queues (`federation_delivery` and `job` with `FOR UPDATE SKIP LOCKED`) commit atomically with the domain mutation that created them.
 3. **Valkey/Redis is degradable acceleration.** Home timeline sorted sets, cross-replica invalidation pub/sub (`nodus:invalidate`), token verification caches, and distributed recompute locks live in Valkey/Redis when configured. If it is absent or down, durable reads fall back to SQL.
 4. **Library-plus-thin-binary roles.** Every active role (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`) puts its real `run()` and `plan()` logic in a library crate so both standalone role containers and the `nodus` umbrella binary execute the exact same code path. (`feed` and `calc` are temporarily retired pending redesign.)
 
@@ -63,10 +61,8 @@ Four rules explain almost every structural choice in the backend:
   - crates/
     - api/
     - auth/
-    - calc/
     - core/
     - federation/
-    - feed/
     - mail/
     - media/
     - proto/
@@ -79,9 +75,7 @@ Four rules explain almost every structural choice in the backend:
     - transport/
   - services/
     - api/
-    - calc/
     - docs/
-    - feed/
     - media/
     - nodus/
     - propagator/
@@ -89,13 +83,6 @@ Four rules explain almost every structural choice in the backend:
     - scan/
     - sync-listener/
     - sync-provider/
-- recommender/
-  - cache/
-  - calculator/
-  - core/
-  - feeds/
-  - net/
-  - store/
 </FileTree>
 
 ## One Request, Two Planes
@@ -104,7 +91,7 @@ When a user creates a post, follows an account, or opens a timeline, the backend
 
 - **Write path (`POST /api/v1/statuses`):** Authenticates the bearer token, validates scopes and visibility, commits the status row, and atomically enqueues outbound `federation_delivery` rows in Postgres. Fan-out to followers below `BIG_ACCOUNT_THRESHOLD` (`50_000`) runs outside the client request latency budget (or asynchronously via `home::fan_out` for Valkey with a 2 s cap).
 - **Read path (`GET /api/v1/timelines/home`):** Reads the Valkey sorted set (`home:{account_id}`) if `NODUS_VALKEY_URL` is configured, or falls back transparently to `statuses::home_page` in Postgres — merging posts from followed big accounts (`>= 50_000` followers) at read time so large authors never trigger massive write amplification.
-- **Discovery path (`nodus-feeds`):** Serves recommendations from precomputed `account_affinity` rows using bounded O(500) arithmetic, while `nodus-calculator` performs graph crawling, similarity passes, and offline model fitting out of band.
+- **Discovery path (retired):** The legacy `nodus-feeds` / `nodus-calculator` discovery engine is retired pending redesign; no active request path depends on it.
 
 ## Book 4 Reading Map
 
@@ -128,7 +115,7 @@ When a user creates a post, follows an account, or opens a timeline, the backend
     Implement [6.1 nodus-sync-provider](./service-sync-provider/), [6.2 nodus-sync-listener](./service-sync-listener/), and [6.3 Shared sync-protocol Crate & Contract Tests](./services/).
   </Card>
   <Card title="Chapter 7 — Recommendation Services (Retired)" icon="star">
-    Archived reference for [7.1 nodus-feed (Retired)](./service-feed/), [7.2 nodus-calc (Retired)](./service-calc/), and [7.3 Ranking, Similarity & Diversity Algorithms (Retired)](./recommender/). Continue to [Book 5: Frontend, APIs & SDK](../frontend-sdk/).
+    Archived reference for [7.1 nodus-feed (Retired)](./service-feed/), [7.2 nodus-calc (Retired)](./service-calc/), and [7.3 Ranking, Similarity & Diversity Algorithms (Retired)](./recommender/). Active services live in Chapters 3–6; continue to [Book 5: Frontend, APIs & SDK](../frontend-sdk/).
   </Card>
 </CardGrid>
 

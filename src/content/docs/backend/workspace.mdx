@@ -13,7 +13,6 @@ Because Nodus spans multiple repositories with different downstream consumers an
 | --- | --- | --- | --- |
 | `sdk/` | Client SDK & `nodus-protocol` | **2024** | Compiles on native and `wasm32-unknown-unknown` |
 | `server-sdk/` | ActivityPub core, service auth, `sync-protocol` | **2024** | Verified with `--all-features` and `protocol.json` conformance tests |
-| `recommender/` | Feeds, calculator, similarity & ranking | **2024** | `core` remains pure and wasm-safe |
 | `nodus-backend/` | Instance API, store, workers, NSP services | **2021** | **No `let` chains** (`if let ... && ...`) |
 | `web/` | Leptos SSR/CSR frontend | **2024** | Client crate verified on `wasm32-unknown-unknown` |
 
@@ -29,7 +28,7 @@ if let Some(actor) = activity.get("actor").and_then(Value::as_str) {
     }
 }
 
-// Allowed in server-sdk / recommender / sdk / web (edition 2024),
+// Allowed in server-sdk / sdk / web (edition 2024),
 // NOT in nodus-backend:
 // if let Some(actor) = ... && let Some(host) = ... { ... }
 ```
@@ -52,17 +51,15 @@ Downstream CI workflows do not build against unpushed local path overrides; they
 ```mermaid
 flowchart LR
   A["1. sdk/ & server-sdk/"]
-  B["2. recommender/"]
   C["2. nodus-backend/"]
   D["2. web/"]
 
-  A ==> B
   A ==> C
   A ==> D
 ```
 
 <Aside type="caution" title="Always Push Upstream Libraries First">
-  When a change touches wire DTOs, `protocol.json`, `sync-protocol`, or `nodus-protocol`, push **`sdk/` and `server-sdk/` before pushing `recommender/`, `nodus-backend/`, or `web/`**. Pushing a downstream repo first will break CI against the older upstream `@main` commit.
+  When a change touches wire DTOs, `protocol.json`, `sync-protocol`, or `nodus-protocol`, push **`sdk/` and `server-sdk/` before pushing `nodus-backend/` or `web/`**. Pushing a downstream repo first will break CI against the older upstream `@main` commit.
 </Aside>
 
 In the root `nodus` superproject, leave `.devcontainer/devcontainer.json`, `.devcontainer/devcontainer.json.bak`, and unintended submodule gitlink changes uncommitted unless explicitly coordinating a superproject bump.
@@ -92,13 +89,6 @@ Use these commands before pushing changes in each backend-related workspace:
       RUSTFLAGS="-D warnings" cargo clippy -p nodus-client-sdk --no-default-features --all-targets -- -D warnings && \
       RUSTFLAGS="-D warnings" cargo clippy -p nodus-protocol --features wasm --target wasm32-unknown-unknown -- -D warnings && \
       cargo test --workspace --all-features
-    ```
-  </TabItem>
-  <TabItem label="recommender">
-    ```sh
-    cargo fmt --all -- --check && \
-      RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings && \
-      cargo test -p nodus-core
     ```
   </TabItem>
 </Tabs>

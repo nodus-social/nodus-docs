@@ -47,7 +47,7 @@ Every resilient system is defined less by the features it says *yes* to than by 
 
 ## ADR 5: Rust 2021 for `nodus-backend` vs. Rust 2024 for SDK, Server-SDK, Recommender & Web
 
-- **Context:** Newer Nodus workspaces (`nodus-sdk`, `nodus-server-sdk`, `nodus-recommender`, `nodus-web`, `nodus-aio`) were authored cleanly on Rust edition **2024**. Meanwhile, `nodus-backend` carries a larger, battle-tested backend surface pinned to Rust edition **2021**.
+- **Context:** Newer Nodus workspaces (`nodus-sdk`, `nodus-server-sdk`, `nodus-web`, `nodus-aio`) were authored cleanly on Rust edition **2024** (the legacy `nodus-recommender` is retired). Meanwhile, `nodus-backend` carries a larger, battle-tested backend surface pinned to Rust edition **2021**.
 - **Decision:** Keep **`nodus-backend` on Rust edition 2021** intentionally (no `let` chains like `if let ... && ...`; use nested `if let`), while enforcing uniform workspace-wide rigor (`warnings = { level = "deny" }`, `cargo fmt --all -- --check`, `cargo clippy -- -D warnings`, and keeping `#[cfg(test)] mod tests` at file bottoms) across *every* repository.
 - **Upside:** Avoids churn and risky broad syntax rewrites across the largest backend codebase while letting newer crates adopt modern Rust 2024 ergonomics immediately.
 - **Trade-off accepted:** Contributors switching between `nodus-backend` and sibling repos must keep edition differences in mind—documented right in `AGENTS.md` and caught instantaneously by CI.

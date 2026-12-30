@@ -293,6 +293,6 @@ curl -fsS -X POST "https://nodus.example/api/v1/admin/media/recompute-blurhashes
 If you build Nodus images from source instead of pulling `ghcr.io/nodus-social/*`, always push repositories in dependency order because downstream CI checks out upstream `main`:
 
 1. `sdk/` and `server-sdk/` first
-2. `nodus-backend/` and `web/` second (`recommender/` is archived pending redesign)
+2. `nodus-backend/` and `web/` second (the legacy recommender is retired and removed)
 
 **Next:** [4.2 Health Checks, Pruning & Troubleshooting →](../monitoring-and-maintenance/)

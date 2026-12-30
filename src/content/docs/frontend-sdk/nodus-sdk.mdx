@@ -1,6 +1,6 @@
 ---
 title: "2.1 SDK Architecture: Nodus-First & matrix-rust-sdk Inspired"
-description: How nodus-sdk inverts the adapter model around canonical nodus-protocol, isolates transports across 10 Rust 2024 crates, and adopts proven matrix-rust-sdk patterns.
+description: How nodus-sdk inverts the adapter model around canonical nodus-protocol, isolates transports across 9 Rust 2024 crates, and adopts proven matrix-rust-sdk patterns.
 ---
 
 import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
@@ -11,7 +11,7 @@ import { Aside, Card, CardGrid } from "@astrojs/starlight/components";
 
 Early Fediverse SDKs treat Mastodon as the universal model and bolt extensions onto the side. Nodus explicitly **inverted** that hierarchy:
 
-- **`nodus-protocol` is the canonical source of truth.** It owns the 75-variant `Feature` vocabulary, `/api/v1/meta` capability negotiation, batching, state sync (`sync_root`, `sync_diff`), typed events, and **one** shared REST/WS/SSE implementation (`NodusInstance<T>` over `Transport`).
+- **`nodus-protocol` is the canonical source of truth.** It owns the 72-variant `Feature` vocabulary, `/api/v1/meta` capability negotiation, batching, state sync (`sync_root`, `sync_diff`), typed events, and **one** shared REST/WS/SSE implementation (`NodusInstance<T>` over `Transport`).
 - **`nodus-mastodon` and `nodus-misskey` are thin optional compatibility adapters** (`default = ["mastodon", "misskey"]`). They reuse `nodus-protocol::rest` (`Token`, retry constants, body limits, `Transport`) and only sanitize Nodus-only parameters or translate dialect quirks (such as Misskey's `POST /api/*` body token `i`).
 - **Zero `nodus-mastodon` references in `web/`.** The browser client imports `nodus-protocol` and `nodus-client-sdk` directly — yet seamlessly connects to Nodus, Mastodon, and Misskey instances through `AnyInstance<T>`.
 
@@ -27,24 +27,23 @@ flowchart TD
 ```
 
 <Aside type="caution" title="Strict One-Way Dependency Graph">
-  `nodus-persist` depends on `nodus-state` (never the reverse) because `CacheKey::Timeline` names `Timeline`. `nodus-discovery` depends on `nodus-state` because `state` owns the `Discovery` trait. Neither `nodus-state`, `nodus-persist`, nor `nodus-runtime` ever pulls in `reqwest`, `gloo-net`, or `web-sys`.
+  `nodus-persist` depends on `nodus-state` (never the reverse) because `CacheKey::Timeline` names `Timeline`. Neither `nodus-state`, `nodus-persist`, nor `nodus-runtime` ever pulls in `reqwest`, `gloo-net`, or `web-sys`.
 </Aside>
 
-## The 10-Crate Workspace
+## The 9-Crate Workspace
 
 Every crate in `sdk/crates/` exists for one distinct reason to change:
 
 | Crate | Owns | Feature / Target Notes |
 | --- | --- | --- |
-| `nodus-shared` | Wire types shared with `nodus-recommender` (`AccountFeed`, `PostFeed`, `EventBatch`, `Meta`, `CONTRACT_VERSION`) | Pure data, zero I/O |
+| `nodus-shared` | Wire types shared across the SDK and backend (`Meta`, `CONTRACT_VERSION`, and protocol DTOs) | Pure data, zero I/O |
 | `nodus-client-core` | Canonical domain model (`Status`, `Account`, `Page`, `LocalId`), `InstanceApi`, `SyncApi`, `Streaming`, profile query models, compact DOD index entries | `serde`, `url`, `thiserror` |
-| `nodus-protocol` | Canonical Nodus client, `Feature` (75 variants), `ActiveFeatures(u128/bitfield)`, baseline matrix, `batch`, `state_sync`, `events`, `NodusInstance<T>` | Default features empty; opt into `native` or `wasm` |
+| `nodus-protocol` | Canonical Nodus client, `Feature` (72 variants), `ActiveFeatures(u128/bitfield)`, baseline matrix, `batch`, `state_sync`, `events`, `NodusInstance<T>` | Default features empty; opt into `native` or `wasm` |
 | `nodus-mastodon` | Thin `MastodonInstance<T>` adapter sanitizing Nodus-only params with local DOD filter/sort fallback | Optional via `feature = "mastodon"` |
 | `nodus-misskey` | Thin `MisskeyInstance<T>` adapter over `nodus-protocol::rest` | Optional via `feature = "misskey"` |
-| `nodus-discovery` | Concrete `Discovery` transports (`DiscoveryClient` native, `BrowserDiscovery` wasm) | Maps `426` to `ClientTooOld` |
 | `nodus-persist` | `Persistence` trait, `CacheKey` (8 variants), `MemoryPersistence`, `VersionedPersistence<P>` | Bytes-only port, no HTTP |
-| `nodus-state` | `AppState`, `Handle<T>` (`batch`, `set_if_changed`, `VectorDiff`), `LinkedChunk`, `LruIndex`, `SendQueueState`, `SyncIndicator`, `Command`, `Discovery` trait | No async, no I/O |
-| `nodus-runtime` | `Sdk<I, D, P, C>`, `WeakSdk`, `SyncService`, `Driver`, `Scheduler`, `Clock`, offline `SendQueue` runtime, `SdkError` | Generic over 4 ports |
+| `nodus-state` | `AppState`, `Handle<T>` (`batch`, `set_if_changed`, `VectorDiff`), `LinkedChunk`, `LruIndex`, `SendQueueState`, `SyncIndicator`, `Command` | No async, no I/O |
+| `nodus-runtime` | `Sdk<I, P, C>`, `WeakSdk`, `SyncService`, `Driver`, `Scheduler`, `Clock`, offline `SendQueue` runtime, `SdkError` | Generic over 3 ports |
 | `nodus-client-sdk` | Zero-logic re-export facade, `Protocol`/`Probe`, and `AnyInstance<T>` | `default = ["mastodon", "misskey"]` |
 
 ### `AnyInstance<T>`: One Polymorphic Handle
@@ -89,7 +88,7 @@ A background daemon benefits from an actor (`mpsc::Sender<Command>` + `broadcast
 - `Sdk::dispatch(Command)` mutates `AppState` synchronously without inserting a channel hop or extra microtask between a click and the rendered frame.
 - `Handle<T>::batch` coalesces multi-step updates (for example inserting statuses, updating the timeline page, and bumping pagination state) into a single subscriber notification.
 - `Handle::notify` snapshots subscribers before invoking them, so listeners can safely subscribe or drop themselves mid-notification.
-- If work ever moves into a Web Worker, the port boundary (`InstanceApi`, `Discovery`, `Persistence`, `Clock`) stays intact — only the transport implementations swap to `postMessage`.
+- If work ever moves into a Web Worker, the port boundary (`InstanceApi`, `Persistence`, `Clock`) stays intact — only the transport implementations swap to `postMessage`.
 
 <Aside type="note" title="Burst Backpressure">
   Because `dispatch` runs subscribers synchronously, a UI layer reading a bursty SSE socket should coalesce bursts per animation frame rather than dispatching hundreds of times inside one tick. `Command` carries whole pages or upserts so coalescing stays trivial.
@@ -142,7 +141,7 @@ cargo test --workspace --all-features
 
 ### Target Portability Rule
 
-A transport crate (`nodus-protocol`, `nodus-discovery`) is the **only** place allowed to contain `#[cfg(feature = "wasm")]` or `#[cfg(target_arch = "wasm32")]`. If a transport type leaks into `nodus-state`, `nodus-persist`, or `nodus-runtime`, the `wasm32` or native build fails immediately in CI.
+A transport crate (`nodus-protocol`) is the **only** place allowed to contain `#[cfg(feature = "wasm")]` or `#[cfg(target_arch = "wasm32")]`. If a transport type leaks into `nodus-state`, `nodus-persist`, or `nodus-runtime`, the `wasm32` or native build fails immediately in CI.
 
 ## Choosing Between `nodus-client-sdk` and Direct `nodus-protocol`
 

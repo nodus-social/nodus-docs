@@ -23,7 +23,7 @@ Read the diagram from bottom to top on a page load, and from top to bottom on a 
 
 1. **`nodus-backend` (`nodus-api`)** owns authorization, SQL filtering, sorting, federation backfill, rate limits, and persistence. It serves one Postgres store through canonical Nodus endpoints, Mastodon v1/v2 compatibility endpoints, and selected Misskey endpoints.
 2. **`nodus-protocol`** is the canonical client wire layer. It encodes capability negotiation (`GET /api/v1/meta`), REST pagination, batching, state sync, typed streaming events, and shared transport primitives (`Transport`, `Token`, retry/error mapping). Thin `mastodon` and `misskey` adapters sit beside it rather than replacing it.
-3. **`nodus-sdk` (`nodus-client-sdk`)** owns client state and lifecycle rules — never the DOM, and never a concrete HTTP stack. Inspired by `matrix-rust-sdk`, it runs a single generic state machine (`Sdk<I, D, P, C>`) with gap-aware `LinkedChunk` timelines, LRU-bounded entity caches, schema-versioned persistence, an offline `SendQueue`, `SyncService`, and in-flight request deduplication.
+3. **`nodus-sdk` (`nodus-client-sdk`)** owns client state and lifecycle rules — never the DOM, and never a concrete HTTP stack. Inspired by `matrix-rust-sdk`, it runs a single generic state machine (`Sdk<I, P, C>`) with gap-aware `LinkedChunk` timelines, LRU-bounded entity caches, schema-versioned persistence, an offline `SendQueue`, `SyncService`, and in-flight request deduplication.
 4. **`nodus-web` (`nodus-web-server` + `nodus-web-client`)** owns routing, SSR painting, `#nodus-page` JSON hydration islands, HTML sanitization, BlurHash rendering, natural media framing, accessibility, and Leptos signal bridging. It contains **zero** ranking math and **zero** direct `fetch` calls inside UI components.
 5. **The browser DOM** displays immutable server markup on first byte, hydrates cleanly without replacing painted content, and dispatches keyboard, pointer, and `online`/`offline` events back into the bridge.
 
@@ -34,19 +34,15 @@ Splitting the client stack into separate crates is not ceremony — it prevents 
 | Layer | Owns | Explicitly Does Not Own |
 | --- | --- | --- |
 | `nodus-backend` | Capabilities, SQL filters/sorts, `offset:` cursors, OAuth/OIDC, federation, translations | UI layout, client reveal toggles, scroll restoration |
-| `nodus-protocol` | Canonical Nodus HTTP/SSE/WS wire DTOs, `Feature` bitset (75 names), `Transport` traits | Observable UI state, browser storage, DOM APIs |
+| `nodus-protocol` | Canonical Nodus HTTP/SSE/WS wire DTOs, `Feature` bitset (72 names), `Transport` traits | Observable UI state, browser storage, DOM APIs |
 | `nodus-sdk` | `AppState`, `Command`, `LinkedChunk`, LRU limits, `SendQueue`, `SyncService`, dedup | `web_sys`, `reqwest`, Leptos signals, CSS classes |
 | `nodus-web` | Leptos routes, `#nodus-page` islands, `WebPersistence`, `Memo::new` bridges, `nodus-ui` | Direct `nodus-mastodon` calls, scoring math, uncached fetches |
-
-<Aside type="note" title="Two Planes, One App">
-  The SDK separates the **data plane** (`InstanceApi`, targeting the user's own instance) from the **discovery plane** (`Discovery`). While legacy `nodus-feed` and `nodus-calc` are temporarily retired pending redesign, `SdkError::is_discovery_only()` guarantees timelines, threads, search, and composing keep working untouched.
-</Aside>
 
 ### Edition and Target Discipline
 
 - **`sdk/`** and **`web/`** are **Rust edition 2024** and compile for both native targets and `wasm32-unknown-unknown`.
 - **`nodus-backend/`** is **Rust edition 2021** (no `let` chains; nested `if let` only).
-- `nodus-state`, `nodus-persist`, and `nodus-runtime` carry **no** `reqwest`, `gloo-net`, or `web-sys` dependencies. Only transport crates (`nodus-protocol`, `nodus-discovery`) switch on `feature = "native"` vs `feature = "wasm"`.
+- `nodus-state`, `nodus-persist`, and `nodus-runtime` carry **no** `reqwest`, `gloo-net`, or `web-sys` dependencies. Only the transport crate (`nodus-protocol`) switches on `feature = "native"` vs `feature = "wasm"`.
 
 ## What Changes When You Build Against Nodus
 
@@ -54,7 +50,7 @@ Depending on your role, you only need to touch the layer that matches your probl
 
 <CardGrid>
   <Card title="Calling HTTP / SSE Directly" icon="rocket">
-    Read `GET /api/v1/meta` for the 75-name capability contract, paginate profiles and graphs by `10` with SQL-backed filters, and consume `/api/v1/streaming` over SSE.
+    Read `GET /api/v1/meta` for the 72-name capability contract, paginate profiles and graphs by `10` with SQL-backed filters, and consume `/api/v1/streaming` over SSE.
   </Card>
   <Card title="Integrating Mastodon / Misskey Apps" icon="puzzle">
     Existing Mastodon clients (Elk, Phanpy, Tusky, Ice Cubes) work out of the box. Nodus extends responses additively while `nodus-docs` aggregates live OpenAPI 3.1 specs over gRPC.
@@ -100,7 +96,7 @@ This book is organized into three sequential parts (9 chapters total):
 
 ### Part 2 — The Nodus Client SDK
 4. [2.1 SDK Architecture: Nodus-First & matrix-rust-sdk Inspired](./nodus-sdk/) — Crate graph, inverted adapter model, zero `nodus-mastodon` coupling in `web/`, and adopted `matrix-rust-sdk` patterns.
-5. [2.2 Ports, State Machine, Caching & Sync](./sdk-ports-and-state/) — `Sdk<I, D, P, C>`, `InstanceApi` (33 methods), `Discovery`, `Persistence`, `Clock`, `Streaming`, `Command` transitions, `LinkedChunk`, `SendQueue`, `SyncService`, and `WeakSdk`.
+5. [2.2 Ports, State Machine, Caching & Sync](./sdk-ports-and-state/) — `Sdk<I, P, C>`, `InstanceApi` (33 methods), `Persistence`, `Clock`, `Streaming`, `Command` transitions, `LinkedChunk`, `SendQueue`, `SyncService`, and `WeakSdk`.
 6. [2.3 Building a 3rd-Party Client Cookbook](./sdk-client-guide/) — Step-by-step Rust cookbook for native CLI/desktop and `wasm32` apps.
 
 ### Part 3 — `nodus-web` Frontend Engineering
@@ -128,7 +124,7 @@ cargo test -p nodus-ui
 ```
 
 <Aside type="caution" title="Dependency Push Order">
-  Always push `sdk/` and `server-sdk/` **before** `nodus-backend/` and `web/` (`recommender/` is archived pending redesign). Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and `nodus-backend@main`.
+  Always push `sdk/` and `server-sdk/` **before** `nodus-backend/` and `web/`. Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and `nodus-backend@main`.
 </Aside>
 
 <Aside type="tip" title="Cross-Book References">

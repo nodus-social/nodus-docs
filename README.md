@@ -16,9 +16,9 @@ Hybrid documentation portal for **Nodus**:
 | Book                        | Path                             | Focus                                                                                                                                      |
 | --------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | **1. About Nodus**          | `src/content/docs/overview/`     | What Nodus is, comparisons vs Mastodon/Misskey, features, approaches & design decisions                                                    |
-| **2. Server Hosting**       | `src/content/docs/hosting/`      | Nodus AIO, 10-role Docker Compose, Caddy HTTP/3 routing, env vars, operations                                                              |
+| **2. Server Hosting**       | `src/content/docs/hosting/`      | Nodus AIO, 8-role Docker Compose, Caddy HTTP/3 routing, env vars, operations                                                              |
 | **3. Protocols**            | `src/content/docs/protocols/`    | ActivityPub baseline, Misskey hybrid federation, Nodus Sync Protocol v1 (`nodus.sync.v1`), generated XML wire contracts & invariant matrix |
-| **4. Backend Development**  | `src/content/docs/backend/`      | `nodus-backend` (Rust 2021), `server-sdk` (Rust 2024), services, storage migrations, backfill, media/auth, recommender                     |
+| **4. Backend Development**  | `src/content/docs/backend/`      | `nodus-backend` (Rust 2021), `server-sdk` (Rust 2024), services, storage migrations, backfill, media/auth, archived recommender notes                     |
 | **5. Frontend, APIs & SDK** | `src/content/docs/frontend-sdk/` | HTTP/SSE/WS APIs, `nodus-sdk` state machine, 3rd-party client guide, `nodus-web` SSR/CSR, UI/a11y/mobile perf                              |
 
 ## Commands

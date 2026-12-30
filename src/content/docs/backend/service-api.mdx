@@ -25,7 +25,7 @@ The binary crate (`services/api`) is a thin wrapper that starts `nodus_server_pr
       - mastodon.rs (healthz, readyz, instance v1/v2, core timelines)
       - misskey.rs (Misskey RPC surface) & miauth.rs (MiAuth flow)
       - nodus.rs (capabilities, batch, sync root/diff, remote-timeline, presence)
-      - meta.rs (75 canonical feature flags matching nodus-protocol)
+      - meta.rs (72 canonical feature flags matching nodus-protocol)
       - activitypub.rs & nodeinfo.rs (WebFinger, actors, inbox/outbox, NodeInfo)
       - authorized_fetch.rs (secure-mode HTTP Signature middleware)
       - accounts.rs, statuses.rs, reactions.rs, groups.rs, libraries.rs
@@ -80,7 +80,7 @@ flowchart TD
 - **Single SQL seam:** Handlers call typed functions on `nodus_server_store` (`state.store().pool()`). Never add raw SQL queries directly inside `crates/api/src/`.
 - **Optional Valkey acceleration:** Setting `NODUS_VALKEY_URL` enables `HomeShards` fan-out and `ValkeyInvalidator` publishing on `NODUS_VALKEY_CHANNEL` (default `nodus:invalidate`). When unset, home timelines fall back cleanly to SQL.
 - **gRPC OpenAPI registration:** `services/api/src/main.rs` calls `nodus_server_proto::spawn_docs_reporter("nodus-api", ...)`. When `NODUS_DOCS_GRPC_URL` is set, it renews its lease every `60s` (`ttl_secs = 120`); when unset, it is a silent no-op.
-- **Capability lockstep:** `meta::FEATURES` in `crates/api/src/meta.rs` must match `nodus_protocol::Feature::ALL` identically (`75` feature names).
+- **Capability lockstep:** `meta::FEATURES` in `crates/api/src/meta.rs` must match `nodus_protocol::Feature::ALL` identically (`72` feature names; the three legacy recommender flags are retired).
 
 ## Step-by-Step Recipe: Add a New Endpoint
 

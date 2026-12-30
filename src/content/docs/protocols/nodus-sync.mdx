@@ -60,6 +60,9 @@ The manifest returns a `sync_manifest` JSON document (media type `application/vn
     "sse": true,
     "websocket": true,
     "rfc9220_ws_over_h3": false,
+    "webtransport": false,
+    "multiplexed_session": true,
+    "encodings": ["zstd", "gzip", "identity"],
     "alt_svc": "h3=\":443\"; ma=86400"
   },
   "scopes": [
@@ -72,6 +75,13 @@ The manifest returns a `sync_manifest` JSON document (media type `application/vn
     "interactions_coalesce_ms": 3000,
     "default_batch_window_ms": 0,
     "max_batch_window_ms": 30000,
+    "max_batch_events": 128,
+    "max_batch_bytes": 1048576,
+    "max_inline_bytes": 32768,
+    "max_nack_ranges": 32,
+    "max_relay_hops": 2,
+    "default_credit_frames": 64,
+    "default_credit_bytes": 4194304,
     "default_lease_ttl_secs": 86400,
     "max_lease_ttl_secs": 604800,
     "max_active_leases_per_peer": 8,
@@ -79,8 +89,10 @@ The manifest returns a `sync_manifest` JSON document (media type `application/vn
   },
   "endpoints": {
     "leases": "/federation/sync/v1/leases",
+    "lease_ack": "/federation/sync/v1/leases/{lease_id}/ack",
     "delta": "/federation/sync/v1/delta",
     "stream": "/federation/sync/v1/stream",
+    "session": "/federation/sync/v1/session",
     "snapshot": "/federation/sync/v1/snapshot",
     "reconcile_check": "/federation/sync/v1/reconcile/check",
     "reconcile_buckets": "/federation/sync/v1/reconcile/buckets",
@@ -107,16 +119,30 @@ Every endpoint **except** `GET /.well-known/nodus-sync` requires an HTTP Signatu
 
 Because NSP authenticates every request itself, `/federation/sync/` bypasses the API's `NODUS_AUTHORIZED_FETCH` middleware cleanly.
 
-## HTTP/3 (QUIC) Primary Transport with Automatic Fallback
+## HTTP/3 (QUIC) Multiplexed Sessions & Fallback Ladder
 
-NSP targets **HTTPS over HTTP/3 (QUIC)** as its primary transport while staying 100% compatible with standard reverse proxies and HTTP/2 or HTTP/1.1 fallbacks:
+NSP targets **HTTPS over HTTP/3 (QUIC)** as its primary transport while staying 100% compatible with standard reverse proxies, WebSockets, SSE, and plain HTTP polling. Peers walk down this deterministic fallback ladder from richest to most universal:
 
-| Transport Layer | Role | Advantages |
+| Fallback Step | Transport Layer | Advantages & Role |
 | --- | --- | --- |
-| **HTTP/3 (QUIC)** *(primary)* | Negotiated via TLS 1.3 ALPN and `Alt-Svc: h3=":443"; ma=86400` | Eliminates TCP head-of-line blocking, 0-RTT/1-RTT reconnects, native multiplexing over one connection. |
-| **HTTP/2 & HTTP/1.1** *(automatic fallback)* | Standard TLS fallback behind Caddy or other proxies | Works universally even when UDP/443 is blocked on restrictive networks. |
-| **SSE (`text/event-stream`)** *(baseline stream)* | Default framing on `GET /federation/sync/v1/stream` | Simple unidirectional frames with native `Last-Event-ID` cursor resume. |
-| **WebSocket upgrade** *(optional extension)* | Enabled via `NODUS_SYNC_TRANSPORT=ws` (RFC 9220 H3, RFC 8441 H2, or HTTP/1.1 Upgrade) | Carries the same JSON frames plus bidirectional client control messages (`ack`, `pull_range`, `update_window`). |
+| **1. WebTransport over HTTP/3** *(advertised)* | Negotiated when `transports.webtransport` is `true` (optional `webtransport_endpoint`) | Lowest-latency bidirectional datagrams and multiplexed streams over QUIC. |
+| **2. HTTP/3 (QUIC)** *(primary)* | TLS 1.3 ALPN and `Alt-Svc: h3=":443"; ma=86400` | Eliminates TCP head-of-line blocking, 0-RTT/1-RTT reconnects, native multiplexing. |
+| **3. HTTP/2** *(automatic fallback)* | Standard TLS proxy fallback when UDP/443 is blocked | Multiplexed TCP streams behind Caddy or common reverse proxies. |
+| **4. WebSocket** *(multiplexed session / upgrade)* | `GET /federation/sync/v1/session` or `NODUS_SYNC_TRANSPORT=ws` (RFC 9220 H3, RFC 8441 H2, or HTTP/1.1 Upgrade) | Carries multiplexed leases, credits, selective NACKs, and compressed binary frames on one socket. |
+| **5. SSE (`text/event-stream`)** *(baseline stream)* | Default unidirectional framing on `GET /federation/sync/v1/stream` | Simple HTTP streaming with `Last-Event-ID` resume and REST `POST /leases/{lease_id}/ack`. |
+| **6. Plain HTTP/TLS polling** *(last resort)* | Periodic `POST /federation/sync/v1/delta` | Works through restrictive proxies that block long-lived streams and upgrades. |
+
+### Long-Lived Multiplexed Sessions (`GET /federation/sync/v1/session`)
+
+Instead of opening one stream per subscription, peers can maintain a single long-lived session on `GET /federation/sync/v1/session` and multiplex multiple owned leases using `AttachLease` and `DetachLease` control frames. Flow-control credits, pauses (`stream_paused`), and ACK/NACK windows stay strictly scoped to each `lease_id` so one slow subscription never stalls its siblings (`INV-SYNC-04`).
+
+### Negotiated Compression & Payload Tiers
+
+NSP negotiates wire compression independently on HTTP and session transports, preferring **`zstd` > `gzip` > `identity`** (`CompressionCodec`):
+
+- **HTTP endpoints:** advertise `Accept-Encoding` and honor `Content-Encoding` on compressed request/response bodies.
+- **Multiplexed WS sessions:** exchange `Hello` / `Welcome` capability frames to agree on a codec; binary WS frames carry a 1-byte leading codec tag (`0x00` = `identity`, `0x01` = `zstd`, `0x02` = `gzip`) with a bounded **`8 MiB` decompression cap** to prevent zip-bomb memory exhaustion.
+- **Payload sizing (`PayloadTier`):** each lease selects `ref_only` (metadata + `payload_ref` only; fetch bodies out-of-band), `inline_compact` (inline up to `max_inline_bytes`, spilling larger objects to `payload_ref`), or `inline_full` (inline up to the hard frame cap while keeping media blobs strictly out-of-band).
 
 ## Level 1 (`dedup`) vs. Level 2 (`stream`)
 

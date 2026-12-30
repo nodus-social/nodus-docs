@@ -68,6 +68,20 @@ Open live SSE or WebSocket upgrade stream anchored at after_seq or Last-Event-ID
 | `lease_id` | `string` | no | Owned active lease |
 | `after_seq` | `uint64` | yes | Resume cursor |
 
+### `open_session` — `GET /federation/sync/v1/session`
+
+Open multiplexed multi-lease WS/WebTransport session with credits, ACK windows, and zstd negotiation
+
+### `ack_lease` — `POST /federation/sync/v1/leases/{lease_id}/ack`
+
+Submit contiguous ACK watermark and selective NACK ranges for SSE/HTTP-fallback peers
+
+| Parameter | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `lease_id` | `string` | no | Owned active lease |
+| `ack_through_seq` | `uint64` | no | Contiguous applied watermark |
+| `nack_ranges` | `array<seq_range>` | no | Bounded missing sequence holes |
+
 ### `pull_snapshot` — `POST /federation/sync/v1/snapshot`
 
 Paginate public-only baseline state anchored at snapshot_seq
@@ -104,3 +118,21 @@ Provider overflow notice instructing pull_delta or reconcile
 | --- | --- | --- |
 | `head_seq` | `uint64` | Current provider log head |
 | `ts` | `timestamp` | Server UTC timestamp |
+
+### event `stream_paused`
+
+Per-lease pause notice emitted when receiver frame or byte credits reach zero
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `lease_id` | `string` | Paused lease identifier |
+| `head_seq` | `uint64` | Current provider log head |
+| `reason` | `string` | Pause cause (e.g. credits_exhausted) |
+
+### event `stream_nack_batch`
+
+Selective retransmission fulfilling a missing range from ack_window_request
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `batch` | `delta_batch` | Retransmitted delta_batch |

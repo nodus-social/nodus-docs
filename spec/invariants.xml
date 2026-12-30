@@ -47,6 +47,21 @@
     verify="store::sync::compact_expired atomically updates GREATEST(log_floor_seq, cutoff_seq).">
     Compacting expired `sync_event` rows must atomically advance `sync_meta.log_floor_seq` so `410 cursor_expired` responses remain exact.
   </invariant>
+  <invariant id="INV-SYNC-04" book="Protocols" severity="must"
+    title="Credit-Based Backpressure Isolation"
+    verify="nodus-sync-protocol::flow::tests::credit_bucket_pauses_and_resumes_independently + sync-provider session test.">
+    When one lease exhausts its frame or byte credit budget, only that lease pauses and emits `stream_paused`; sibling leases sharing the same multiplexed session continue uninterrupted.
+  </invariant>
+  <invariant id="INV-SYNC-05" book="Protocols" severity="must"
+    title="Deterministic Idempotent Replay"
+    verify="nodus-sync-protocol::gap::tests::builds_ack_window_and_missing_ranges + store::sync idempotent apply.">
+    Replayed mutations with `version &lt;= stored_version` must be strict no-ops, and `counters` events must carry absolute snapshot totals rather than relative deltas.
+  </invariant>
+  <invariant id="INV-SYNC-06" book="Protocols" severity="must"
+    title="Bounded Loop-Free and Spoof-Safe Relaying"
+    verify="nodus-sync-protocol::flow::tests::relay_guard_blocks_loops_ttl_and_hops + codec::tests::unsigned_relay_forces_ref_only.">
+    Relayed events must be dropped if `hop_count &gt;= max_hops`, expired, `self_domain` is in `via`, or `dedup_hint` was already seen; unsigned relays must be stripped to `ref_only` hints.
+  </invariant>
   <invariant id="INV-BE-01" book="Backend" severity="must" title="Edition 2021 and Zero Warnings"
     verify="CI runs cargo fmt --check and cargo clippy --workspace --lib --bins -- -D warnings on nodus-backend.">
     `nodus-backend` must compile cleanly on Rust edition 2021 with zero compiler or clippy warnings under `-D warnings`.

@@ -86,6 +86,26 @@ Recovery directive carried inside stream_gap
 | `pull_delta` | 0 | Fill missed range via POST /delta |
 | `reconcile` | 1 | Execute Level 1 SHA-256 reconciliation |
 
+## enum `compression_codec`
+
+Negotiated wire compression codec for NSP v1 batches and HTTP bodies
+
+| Variant | Value | Meaning |
+| --- | --- | --- |
+| `identity` | 0 | Uncompressed JSON |
+| `zstd` | 1 | Zstandard frame compression |
+| `gzip` | 2 | Gzip compression fallback |
+
+## enum `payload_tier`
+
+Control-stream payload sizing policy for delta events
+
+| Variant | Value | Meaning |
+| --- | --- | --- |
+| `ref_only` | 0 | Emit metadata and payload_ref only; receiver fetches bodies out-of-band |
+| `inline_compact` | 1 | Inline payloads up to max_inline_bytes; spill larger objects to payload_ref |
+| `inline_full` | 2 | Inline payloads up to the hard frame cap while keeping media out-of-band |
+
 ## enum `sync_error_code`
 
 Canonical non-2xx NSP error codes
@@ -121,6 +141,10 @@ Transport capabilities advertised in sync_manifest
 | `sse` | `bool` | no | Supports Server-Sent Events stream |
 | `websocket` | `bool` | no | Supports WebSocket upgrade |
 | `rfc9220_ws_over_h3` | `bool` | no | Supports RFC 9220 WebSocket over HTTP/3 |
+| `webtransport` | `bool` | no | Supports WebTransport over HTTP/3 where configured |
+| `multiplexed_session` | `bool` | no | Supports multi-lease session multiplexing on /session |
+| `encodings` | `array<compression_codec>` | no | Supported frame and body compression codecs |
+| `webtransport_endpoint` | `string` | yes | Optional WebTransport endpoint URL when distinct from base_url |
 | `alt_svc` | `string` | yes | Alt-Svc header value when HTTP/3 is active |
 
 ## struct `sync_endpoints`
@@ -130,8 +154,10 @@ Endpoint paths advertised in sync_manifest
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
 | `leases` | `string` | no | Base path for lease lifecycle endpoints |
+| `lease_ack` | `string` | no | Path template for REST ACK windows and selective NACKs |
 | `delta` | `string` | no | Path for coalesced delta catch-up |
 | `stream` | `string` | no | Path for live SSE/WS stream |
+| `session` | `string` | no | Path for multiplexed multi-lease WS/WebTransport session |
 | `snapshot` | `string` | no | Path for cold-start snapshot pagination |
 | `reconcile_check` | `string` | no | Path for 1-RTT version check |
 | `reconcile_buckets` | `string` | no | Path for SHA-256 bucket digests |
@@ -159,6 +185,13 @@ Operational limits advertised in sync_manifest
 | `max_snapshot_page` | `uint` | no | Max items per snapshot page |
 | `max_fetch_items` | `uint` | no | Upper bound on items per fetch call |
 | `max_reconcile_check_items` | `uint` | no | Upper bound on items per reconcile/check call |
+| `max_batch_events` | `uint64` | no | Maximum events packed into one live delta_batch |
+| `max_batch_bytes` | `uint64` | no | Maximum serialized bytes packed into one live delta_batch |
+| `max_inline_bytes` | `uint64` | no | Default inline payload byte cap before spilling to payload_ref |
+| `max_nack_ranges` | `uint64` | no | Maximum selective NACK ranges allowed per ack_window_request |
+| `max_relay_hops` | `uint64` | no | Hard cap on forwarding hops for relayed events |
+| `default_credit_frames` | `uint64` | no | Default initial frame credit per attached lease |
+| `default_credit_bytes` | `uint64` | no | Default initial byte credit per attached lease |
 
 ## struct `sync_manifest`
 
@@ -190,6 +223,9 @@ Subscription filter evaluated on both live fan-out and historical queries
 | `include_replies` | `bool` | no | Include reply statuses |
 | `include_reblogs` | `bool` | no | Include reblog statuses |
 | `exclude_tags` | `array<string>` | no | Case-insensitive excluded hashtags |
+| `allow_relay` | `bool` | no | Opt in to receiving bounded non-origin relay hints |
+| `max_relay_hops` | `uint64` | no | Maximum accepted relay hop count (clamped to provider policy) |
+| `relay_origins` | `array<string>` | no | Optional allowlist of origin domains accepted via relay |
 
 ## struct `sync_lease`
 
@@ -204,9 +240,69 @@ Active subscription lease state
 | `filter` | `sync_filter` | no | Active event filter |
 | `batch_window_ms` | `uint64` | no | Live batch delay (0 for instant) |
 | `suppress_ap_push` | `bool` | no | Skip redundant public AP pushes while active |
+| `payload_tier` | `payload_tier` | no | Inline vs reference payload delivery tier |
+| `max_inline_bytes` | `uint64` | no | Per-lease inline payload byte cap before spilling to payload_ref |
+| `max_events_per_sec` | `uint64` | yes | Optional token-bucket event pacing cap |
+| `max_bytes_per_sec` | `uint64` | yes | Optional token-bucket byte pacing cap |
 | `created_at` | `timestamp` | no | Lease creation timestamp |
 | `expires_at` | `timestamp` | no | Lease expiry timestamp |
 | `cursor_seq` | `uint64` | no | Last acknowledged sequence watermark |
+
+## struct `seq_range`
+
+Inclusive sequence range used in selective NACK recovery
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `from_seq` | `uint64` | no | First missing sequence (inclusive) |
+| `to_seq` | `uint64` | no | Last missing sequence (inclusive) |
+
+## struct `ack_window_request`
+
+Deterministic contiguous ACK watermark with optional selective NACKs
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `lease_id` | `string` | no | Target lease identifier |
+| `ack_through_seq` | `uint64` | no | Highest contiguous sequence durably applied |
+| `nack_ranges` | `array<seq_range>` | no | Bounded missing sequence holes requested for retransmission |
+
+## struct `credit_grant`
+
+Receiver-advertised flow-control credits for one lease
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `lease_id` | `string` | no | Target lease identifier |
+| `add_frames` | `uint64` | no | Additional delta_batch frames allowed |
+| `add_bytes` | `uint64` | no | Additional serialized bytes allowed |
+| `max_rate_events_per_sec` | `uint64` | yes | Optional dynamic event pacing update |
+
+## struct `payload_ref`
+
+Out-of-band reference for spilled or ref_only event payloads
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `entity_kind` | `entity_kind` | no | Entity discriminator |
+| `entity_uri` | `string` | no | Canonical entity URI |
+| `version` | `uint64` | no | Version matching the referenced payload |
+| `byte_size` | `uint64` | no | Canonical UTF-8 JSON byte length |
+| `sha256` | `string` | no | Lowercase hex SHA-256 of canonical payload |
+
+## struct `relay_meta`
+
+Bounded loop-free forwarding metadata for non-origin relay hints
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `hop_count` | `uint64` | no | Current hop distance from origin (0 at origin) |
+| `max_hops` | `uint64` | no | Hard hop ceiling for this event |
+| `expires_at` | `timestamp` | no | TTL timestamp after which peers must not forward |
+| `origin_seq` | `uint64` | no | Sequence number on the origin publisher |
+| `via` | `array<string>` | no | Ordered forwarding peer domains |
+| `dedup_hint` | `string` | no | SHA-256(origin_host, entity_kind, entity_uri, version) |
+| `origin_proof` | `string` | yes | Optional origin signature enabling inline relay bodies |
 
 ## struct `delta_event`
 
@@ -223,7 +319,10 @@ Single ordered mutation event emitted by the provider
 | `actor_uri` | `string` | yes | Author actor URI |
 | `origin_host` | `string` | no | Authoritative host |
 | `version` | `uint64` | no | Monotonic per-entity version |
-| `payload` | `json` | no | Public JSON payload or minimal tombstone |
+| `payload` | `json` | no | Public JSON payload, null on ref_only, or tombstone |
+| `payload_ref` | `payload_ref` | yes | Out-of-band reference when payload is omitted or spilled |
+| `relay` | `relay_meta` | yes | Forwarding metadata present on relayed events |
+| `idempotency_key` | `string` | yes | Deterministic replay key (origin:kind:uri:version) |
 
 ## struct `delta_batch`
 
@@ -236,6 +335,8 @@ Live stream envelope preserving per-peer prev_to_seq continuity
 | `to_seq` | `uint64` | no | Last event sequence in batch |
 | `prev_to_seq` | `uint64` | no | Previous batch to_seq emitted to this peer |
 | `coalesced` | `bool` | no | Whether redundant updates were collapsed |
+| `encoding` | `compression_codec` | yes | Frame compression codec applied to this batch |
+| `wire_bytes` | `uint64` | yes | Serialized payload size counted against byte credits |
 | `events` | `array<delta_event>` | no | Ordered events |
 
 ## struct `bucket_digest`

@@ -33,7 +33,8 @@ Leases are persisted in `sync_lease` and strictly bound to the verified `peer_do
 | --- | --- | --- |
 | **Create** | `POST /federation/sync/v1/leases` | Negotiate `requested_scopes`, `filter` (`watch` or `instance_public`), `requested_ttl_secs` (default 24h, max 7d), and `suppress_ap_push`. Returns `201` with `granted_scopes` and `denied_scopes`. |
 | **Inspect** | `GET /federation/sync/v1/leases/{lease_id}` | Read current lease state, `cursor_seq`, `log_floor_seq`, and `log_head_seq`. |
-| **Modify / Renew** | `PATCH /federation/sync/v1/leases/{lease_id}` | Extend TTL (listeners auto-renew at 50% TTL), adjust watched actors/entities, or update scopes in place without tearing down the lease. |
+| **Modify / Renew** | `PATCH /federation/sync/v1/leases/{lease_id}` | Extend TTL (listeners auto-renew at 50% TTL), adjust watched actors/entities, `payload_tier`, `max_inline_bytes`, pacing caps, or scopes in place without tearing down the lease. |
+| **ACK / NACK** | `POST /federation/sync/v1/leases/{lease_id}/ack` | Submit contiguous `ack_through_seq` watermark and bounded `nack_ranges` for SSE and HTTP-polling peers. |
 | **Revoke** | `DELETE /federation/sync/v1/leases/{lease_id}` | Terminate the lease (`204 No Content`), close active streams, and immediately restore standard outbound ActivityPub delivery. |
 
 ### Partial Grants Are Valid
@@ -71,7 +72,33 @@ Naively serializing every `DeltaEvent` once per connected subscriber wastes CPU 
 4. Each matching stream wraps the shared `Arc<str>` inside its own tiny `delta_batch` envelope carrying `lease_id`, `prev_to_seq`, `from_seq`, and `to_seq`, dispatched via non-blocking **`try_send`** (`SUBSCRIBER_CHANNEL_CAPACITY = 256`).
 5. **Slow-peer isolation:** if one subscriber's bounded queue overflows, the provider marks a `dropped_range` and emits `event: gap` to *that* peer only—healthy peers never stall.
 
+### Live Frame Coalescing & Delta Batches (`LiveBatcher`)
+
+When a lease sets `batch_window_ms > 0` (up to `max_batch_window_ms`), the provider buffers outgoing events inside a per-lease **`LiveBatcher`** instead of flushing every event individually. A batch flushes as soon as **any** limit triggers:
+
+- elapsed time reaches `batch_window_ms`,
+- queued events reach `max_batch_events`, or
+- serialized payload size reaches `max_batch_bytes`.
+
+Before emission, `LiveBatcher` runs `coalesce_events` to collapse redundant updates for the same entity and emits a single `delta_batch` with chained `prev_to_seq` continuity, optional `encoding` (`CompressionCodec`), and `wire_bytes` counted against byte credits.
+
 Subscribers handle their own local database write batching independently (`nodus-sync-listener` flushes up to `MAX_WRITE_BATCH = 50` events per batch).
+
+## Credit-Based Backpressure & Lease Pacing (`INV-SYNC-04`)
+
+On multiplexed sessions (`GET /federation/sync/v1/session`) and streaming sockets, each lease maintains its own flow-control budget so a lagging consumer cannot stall sibling subscriptions:
+
+- **Per-lease credits (`CreditGrant`):** receivers advertise additional capacity with `add_frames` and `add_bytes` (initialized from `default_credit_frames` / `default_credit_bytes`). Providers deduct one frame and `wire_bytes` per emitted `delta_batch`.
+- **Isolated pauses (`INV-SYNC-04`):** when a lease's frame or byte credit reaches zero, **only that lease** pauses and emits `stream_paused` (`lease_id`, `head_seq`, `reason: "credits_exhausted"`). Sibling leases sharing the same session continue streaming uninterrupted until the paused lease sends another `CreditGrant`.
+- **Optional token-bucket pacing:** leases may configure `max_events_per_sec` and `max_bytes_per_sec` (and update event pacing dynamically via `max_rate_events_per_sec` on `CreditGrant`) to smooth bursty catch-up traffic.
+
+## Deterministic ACK Windows & Idempotent Replays (`INV-SYNC-05`)
+
+To keep restarts and selective retransmissions deterministic across SSE, HTTP polling, and WebSocket sessions:
+
+- **`AckWindowRequest`:** carries the highest contiguous durably applied sequence (`ack_through_seq`) plus bounded `nack_ranges` (each a `seq_range` of inclusive `from_seq..=to_seq`, capped at `max_nack_ranges`).
+- **Dual transport paths:** SSE and plain HTTP peers submit `AckWindowRequest` via `POST /federation/sync/v1/leases/{lease_id}/ack`; multiplexed WS/session peers send `AckWindow` control frames and receive retransmitted `NackBatch` (`stream_nack_batch`) frames inline.
+- **Idempotent replay invariant (`INV-SYNC-05`):** replayed mutations with `version <= stored_version` must be strict no-ops, and `counters` (`SyncOp::Counters`) events always carry **absolute snapshot totals** rather than relative deltas. Every `delta_event` can also include a deterministic `idempotency_key` (`origin:kind:uri:version`).
 
 ## Global 3-Second `interactions` Coalescer
 
@@ -103,20 +130,22 @@ That monotonic floor guarantees two things:
 }
 ```
 
-## Stream Frames (SSE & WebSocket Upgrade)
+## Stream & Multiplexed Session Frames (SSE / WS / Session)
 
-`GET /federation/sync/v1/stream?lease_id=...&after_seq=...` replays any retained events after `Last-Event-ID` (which takes precedence over query `after_seq`) before switching atomically to live tailing.
+`GET /federation/sync/v1/stream?lease_id=...&after_seq=...` replays any retained events after `Last-Event-ID` (which takes precedence over query `after_seq`) before switching atomically to live tailing. `GET /federation/sync/v1/session` carries the same lease-scoped frames across multiple leases attached via `AttachLease` / `DetachLease`, negotiating compression in `Hello` / `Welcome` (binary frame tags `0x00` = `identity`, `0x01` = `zstd`, `0x02` = `gzip`; bounded `8 MiB` decompression).
 
 | Frame | Purpose | Key Fields |
 | --- | --- | --- |
 | `ready` | Stream anchored and live | `lease_id`, `resumed_from_seq`, `log_floor_seq`, `head_seq`, `batch_window_ms`, `expires_at` |
-| `batch` | Continuity-chained `delta_batch` (`id: <to_seq>`) | `lease_id`, `prev_to_seq`, `from_seq`, `to_seq`, `coalesced`, `events` |
+| `batch` | Continuity-chained `delta_batch` (`id: <to_seq>`) | `lease_id`, `prev_to_seq`, `from_seq`, `to_seq`, `coalesced`, `encoding`, `wire_bytes`, `events` |
 | `heartbeat` | Keep-alive every `15s` for drift detection | `head_seq`, `ts` (plus `log_floor_seq`, `expires_at` in draft envelope) |
 | `gap` | Provider buffer overflow notice | `action` (`pull_delta` \| `reconcile`), `missed_from_seq`, `missed_to_seq` |
+| `stream_paused` | Per-lease credit exhaustion notice (`INV-SYNC-04`) | `lease_id`, `head_seq`, `reason` (`credits_exhausted`) |
+| `stream_nack_batch` | Selective retransmission for `AckWindow` (`NackBatch`) | `batch` (`delta_batch`) |
 | `lease_updated` | Live notification after `PATCH /leases/{id}` | updated scopes, filter expansion flag, `reset_cursor_seq` |
 | `lease_revoked` | Lease expired, revoked, or peer suspended | `lease_id`, `reason` |
 
-When connected over WebSocket upgrade (`NODUS_SYNC_TRANSPORT=ws`), the subscriber receives the same JSON frames and can also send `ack`, `pull_range`, and `update_window` control messages on the same socket.
+When connected over WebSocket upgrade (`NODUS_SYNC_TRANSPORT=ws`) or `/federation/sync/v1/session`, the subscriber receives these same frames and sends bidirectional control messages (`Hello`, `AttachLease`, `DetachLease`, `CreditGrant`, `AckWindow`, `pull_range`, `update_window`) on the same socket. Each `delta_event` respects the lease's `payload_tier` (`ref_only`, `inline_compact`, `inline_full`), spilling oversized bodies into `payload_ref` while keeping media strictly out-of-band.
 
 ## The 4-Layer `prev_to_seq` Gap Recovery Ladder
 

@@ -38,10 +38,23 @@ In a peering mesh where `A ↔ B ↔ C`, unrestricted re-exporting would bounce 
 
 - `origin_only: true` is the **mandatory default** for `instance_public` leases: Instance A exports **only** entities whose `origin_host == a.example`.
 - Even if an operator explicitly permits a relay-style mirror (`origin_only: false`), every `DeltaEvent` carries `origin_host`; receivers ignore events where `origin_host == self.domain` and deduplicate by `(entity_kind, entity_uri, version)`.
-- **Media bytes stay lazy:** full sync replicates media *metadata* (`url`, `preview_url`, `blurhash`, `width`, `height`, `sensitive`, `description`) rather than blasting raw blobs over the delta log.
+- **Media bytes stay strictly out-of-band:** full sync replicates media *metadata* (`url`, `preview_url`, `blurhash`, `width`, `height`, `sensitive`, `description`) and spills oversized JSON objects to `payload_ref` according to `payload_tier` (`ref_only`, `inline_compact`, `inline_full`) rather than blasting raw blobs over the delta log.
+
+### 4. Bounded Fan-Out & Relay Hints (`INV-SYNC-06`)
+
+When operators explicitly opt in to receiving non-origin relay hints (`origin_only: false` and `allow_relay: true`), `SyncFilter` adds three controls:
+
+- **`allow_relay`:** opts the lease in to non-origin forwarding hints (disabled by default).
+- **`max_relay_hops`:** caps accepted forwarding distance (clamped to provider policy `max_relay_hops`).
+- **`relay_origins`:** optional allowlist of origin domains accepted via relay.
+
+Every relayed `delta_event` carries a `RelayMeta` object (`hop_count`, `max_hops`, `expires_at`, `origin_seq`, `via`, `dedup_hint`, and optional `origin_proof`). Under **`INV-SYNC-06`**, receivers and forwarders enforce:
+
+- **Drop loops, TTL expiry, hop exhaustion, and duplicates:** discard any event where `hop_count >= max_hops`, `expires_at` has passed, `self_domain` already appears in `via`, or `dedup_hint` (`SHA-256(origin_host, entity_kind, entity_uri, version)`) was already seen.
+- **Unsigned relays forced `ref_only`:** any relayed event lacking a valid `origin_proof` signature is stripped of its inline payload and downgraded to a `ref_only` hint (`payload: null` + `payload_ref`), preventing spoofed bodies while still allowing authorized fetches from the origin.
 
 <Aside type="note" title="Invariant ID note">
-  In Nodus's verified registry ([Invariant Verification Matrix](../reference/invariants/)), **`INV-SYNC-01`** covers public-only filtering, **`INV-SYNC-02`** covers **both** the `origin_only: true` anti-loop default and the `full_sync_policy: "allowlist"` check, and **`INV-SYNC-03`** covers monotonic `log_floor_seq` compaction.
+  In Nodus's verified registry ([Invariant Verification Matrix](../reference/invariants/)), **`INV-SYNC-01`** covers public-only filtering, **`INV-SYNC-02`** covers **both** the `origin_only: true` anti-loop default and the `full_sync_policy: "allowlist"` check, **`INV-SYNC-03`** covers monotonic `log_floor_seq` compaction, **`INV-SYNC-04`** covers credit-based backpressure isolation, **`INV-SYNC-05`** covers deterministic idempotent replay, and **`INV-SYNC-06`** covers bounded loop-free and spoof-safe relaying.
 </Aside>
 
 ## Cold-Start `/snapshot` Bootstrap & Cursor Handoff

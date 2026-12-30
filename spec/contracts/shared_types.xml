@@ -63,6 +63,23 @@
     <entry name="reconcile" value="1" summary="Execute Level 1 SHA-256 reconciliation" />
   </enum>
 
+  <enum name="compression_codec" crate="nodus-sync-protocol">
+    <description summary="Negotiated wire compression codec for NSP v1 batches and HTTP bodies" />
+    <entry name="identity" value="0" summary="Uncompressed JSON" />
+    <entry name="zstd" value="1" summary="Zstandard frame compression" />
+    <entry name="gzip" value="2" summary="Gzip compression fallback" />
+  </enum>
+
+  <enum name="payload_tier" crate="nodus-sync-protocol">
+    <description summary="Control-stream payload sizing policy for delta events" />
+    <entry name="ref_only" value="0"
+      summary="Emit metadata and payload_ref only; receiver fetches bodies out-of-band" />
+    <entry name="inline_compact" value="1"
+      summary="Inline payloads up to max_inline_bytes; spill larger objects to payload_ref" />
+    <entry name="inline_full" value="2"
+      summary="Inline payloads up to the hard frame cap while keeping media out-of-band" />
+  </enum>
+
   <enum name="sync_error_code" crate="nodus-sync-protocol">
     <description summary="Canonical non-2xx NSP error codes" />
     <entry name="invalid_request" value="0" summary="Malformed JSON or missing fields" />
@@ -92,6 +109,14 @@
     <field name="websocket" type="bool" summary="Supports WebSocket upgrade" />
     <field name="rfc9220_ws_over_h3" type="bool"
       summary="Supports RFC 9220 WebSocket over HTTP/3" />
+    <field name="webtransport" type="bool"
+      summary="Supports WebTransport over HTTP/3 where configured" />
+    <field name="multiplexed_session" type="bool"
+      summary="Supports multi-lease session multiplexing on /session" />
+    <field name="encodings" type="array" element="compression_codec"
+      summary="Supported frame and body compression codecs" />
+    <field name="webtransport_endpoint" type="string" optional="true"
+      summary="Optional WebTransport endpoint URL when distinct from base_url" />
     <field name="alt_svc" type="string" optional="true"
       summary="Alt-Svc header value when HTTP/3 is active" />
   </message>
@@ -99,8 +124,12 @@
   <message name="sync_endpoints" crate="nodus-sync-protocol">
     <description summary="Endpoint paths advertised in sync_manifest" />
     <field name="leases" type="string" summary="Base path for lease lifecycle endpoints" />
+    <field name="lease_ack" type="string"
+      summary="Path template for REST ACK windows and selective NACKs" />
     <field name="delta" type="string" summary="Path for coalesced delta catch-up" />
     <field name="stream" type="string" summary="Path for live SSE/WS stream" />
+    <field name="session" type="string"
+      summary="Path for multiplexed multi-lease WS/WebTransport session" />
     <field name="snapshot" type="string" summary="Path for cold-start snapshot pagination" />
     <field name="reconcile_check" type="string" summary="Path for 1-RTT version check" />
     <field name="reconcile_buckets" type="string" summary="Path for SHA-256 bucket digests" />
@@ -134,6 +163,20 @@
     <field name="max_fetch_items" type="uint" summary="Upper bound on items per fetch call" />
     <field name="max_reconcile_check_items" type="uint"
       summary="Upper bound on items per reconcile/check call" />
+    <field name="max_batch_events" type="uint64"
+      summary="Maximum events packed into one live delta_batch" />
+    <field name="max_batch_bytes" type="uint64"
+      summary="Maximum serialized bytes packed into one live delta_batch" />
+    <field name="max_inline_bytes" type="uint64"
+      summary="Default inline payload byte cap before spilling to payload_ref" />
+    <field name="max_nack_ranges" type="uint64"
+      summary="Maximum selective NACK ranges allowed per ack_window_request" />
+    <field name="max_relay_hops" type="uint64"
+      summary="Hard cap on forwarding hops for relayed events" />
+    <field name="default_credit_frames" type="uint64"
+      summary="Default initial frame credit per attached lease" />
+    <field name="default_credit_bytes" type="uint64"
+      summary="Default initial byte credit per attached lease" />
   </message>
 
   <message name="sync_manifest" crate="nodus-sync-protocol">
@@ -165,6 +208,12 @@
     <field name="include_reblogs" type="bool" summary="Include reblog statuses" />
     <field name="exclude_tags" type="array" element="string"
       summary="Case-insensitive excluded hashtags" />
+    <field name="allow_relay" type="bool"
+      summary="Opt in to receiving bounded non-origin relay hints" />
+    <field name="max_relay_hops" type="uint64"
+      summary="Maximum accepted relay hop count (clamped to provider policy)" />
+    <field name="relay_origins" type="array" element="string"
+      summary="Optional allowlist of origin domains accepted via relay" />
   </message>
 
   <message name="sync_lease" crate="nodus-sync-protocol">
@@ -177,9 +226,65 @@
     <field name="batch_window_ms" type="uint64" summary="Live batch delay (0 for instant)" />
     <field name="suppress_ap_push" type="bool"
       summary="Skip redundant public AP pushes while active" />
+    <field name="payload_tier" type="ref" ref="payload_tier"
+      summary="Inline vs reference payload delivery tier" />
+    <field name="max_inline_bytes" type="uint64"
+      summary="Per-lease inline payload byte cap before spilling to payload_ref" />
+    <field name="max_events_per_sec" type="uint64" optional="true"
+      summary="Optional token-bucket event pacing cap" />
+    <field name="max_bytes_per_sec" type="uint64" optional="true"
+      summary="Optional token-bucket byte pacing cap" />
     <field name="created_at" type="timestamp" summary="Lease creation timestamp" />
     <field name="expires_at" type="timestamp" summary="Lease expiry timestamp" />
     <field name="cursor_seq" type="uint64" summary="Last acknowledged sequence watermark" />
+  </message>
+
+  <message name="seq_range" crate="nodus-sync-protocol">
+    <description summary="Inclusive sequence range used in selective NACK recovery" />
+    <field name="from_seq" type="uint64" summary="First missing sequence (inclusive)" />
+    <field name="to_seq" type="uint64" summary="Last missing sequence (inclusive)" />
+  </message>
+
+  <message name="ack_window_request" crate="nodus-sync-protocol">
+    <description summary="Deterministic contiguous ACK watermark with optional selective NACKs" />
+    <field name="lease_id" type="string" summary="Target lease identifier" />
+    <field name="ack_through_seq" type="uint64"
+      summary="Highest contiguous sequence durably applied" />
+    <field name="nack_ranges" type="array" element="seq_range"
+      summary="Bounded missing sequence holes requested for retransmission" />
+  </message>
+
+  <message name="credit_grant" crate="nodus-sync-protocol">
+    <description summary="Receiver-advertised flow-control credits for one lease" />
+    <field name="lease_id" type="string" summary="Target lease identifier" />
+    <field name="add_frames" type="uint64" summary="Additional delta_batch frames allowed" />
+    <field name="add_bytes" type="uint64" summary="Additional serialized bytes allowed" />
+    <field name="max_rate_events_per_sec" type="uint64" optional="true"
+      summary="Optional dynamic event pacing update" />
+  </message>
+
+  <message name="payload_ref" crate="nodus-sync-protocol">
+    <description summary="Out-of-band reference for spilled or ref_only event payloads" />
+    <field name="entity_kind" type="ref" ref="entity_kind" summary="Entity discriminator" />
+    <field name="entity_uri" type="string" summary="Canonical entity URI" />
+    <field name="version" type="uint64" summary="Version matching the referenced payload" />
+    <field name="byte_size" type="uint64" summary="Canonical UTF-8 JSON byte length" />
+    <field name="sha256" type="string" summary="Lowercase hex SHA-256 of canonical payload" />
+  </message>
+
+  <message name="relay_meta" crate="nodus-sync-protocol">
+    <description summary="Bounded loop-free forwarding metadata for non-origin relay hints" />
+    <field name="hop_count" type="uint64"
+      summary="Current hop distance from origin (0 at origin)" />
+    <field name="max_hops" type="uint64" summary="Hard hop ceiling for this event" />
+    <field name="expires_at" type="timestamp"
+      summary="TTL timestamp after which peers must not forward" />
+    <field name="origin_seq" type="uint64" summary="Sequence number on the origin publisher" />
+    <field name="via" type="array" element="string" summary="Ordered forwarding peer domains" />
+    <field name="dedup_hint" type="string"
+      summary="SHA-256(origin_host, entity_kind, entity_uri, version)" />
+    <field name="origin_proof" type="string" optional="true"
+      summary="Optional origin signature enabling inline relay bodies" />
   </message>
 
   <message name="delta_event" crate="nodus-sync-protocol">
@@ -193,7 +298,14 @@
     <field name="actor_uri" type="string" optional="true" summary="Author actor URI" />
     <field name="origin_host" type="string" summary="Authoritative host" />
     <field name="version" type="uint64" summary="Monotonic per-entity version" />
-    <field name="payload" type="json" summary="Public JSON payload or minimal tombstone" />
+    <field name="payload" type="json"
+      summary="Public JSON payload, null on ref_only, or tombstone" />
+    <field name="payload_ref" type="ref" ref="payload_ref" optional="true"
+      summary="Out-of-band reference when payload is omitted or spilled" />
+    <field name="relay" type="ref" ref="relay_meta" optional="true"
+      summary="Forwarding metadata present on relayed events" />
+    <field name="idempotency_key" type="string" optional="true"
+      summary="Deterministic replay key (origin:kind:uri:version)" />
   </message>
 
   <message name="delta_batch" crate="nodus-sync-protocol">
@@ -203,6 +315,10 @@
     <field name="to_seq" type="uint64" summary="Last event sequence in batch" />
     <field name="prev_to_seq" type="uint64" summary="Previous batch to_seq emitted to this peer" />
     <field name="coalesced" type="bool" summary="Whether redundant updates were collapsed" />
+    <field name="encoding" type="ref" ref="compression_codec" optional="true"
+      summary="Frame compression codec applied to this batch" />
+    <field name="wire_bytes" type="uint64" optional="true"
+      summary="Serialized payload size counted against byte credits" />
     <field name="events" type="array" element="delta_event" summary="Ordered events" />
   </message>
 

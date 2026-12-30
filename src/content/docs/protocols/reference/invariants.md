@@ -22,5 +22,8 @@ Every invariant declared in `spec/invariants.xml` carries an explicit verificati
 | `INV-SYNC-01` | Protocols | MUST | Public-Only Sync Surface | crates/store/src/sync.rs enforces visibility='public', deleted_at IS NULL, public groups; sync_emit.rs guards writes. |
 | `INV-SYNC-02` | Protocols | MUST | Origin-Only Anti-Loop Default | nodus-sync-protocol::types::tests::filter_respects_origin_only_and_watch_lists + sync-provider allowlist test. |
 | `INV-SYNC-03` | Protocols | MUST | Monotonic Log Floor Compaction | store::sync::compact_expired atomically updates GREATEST(log_floor_seq, cutoff_seq). |
+| `INV-SYNC-04` | Protocols | MUST | Credit-Based Backpressure Isolation | nodus-sync-protocol::flow::tests::credit_bucket_pauses_and_resumes_independently + sync-provider session test. |
+| `INV-SYNC-05` | Protocols | MUST | Deterministic Idempotent Replay | nodus-sync-protocol::gap::tests::builds_ack_window_and_missing_ranges + store::sync idempotent apply. |
+| `INV-SYNC-06` | Protocols | MUST | Bounded Loop-Free and Spoof-Safe Relaying | nodus-sync-protocol::flow::tests::relay_guard_blocks_loops_ttl_and_hops + codec::tests::unsigned_relay_forces_ref_only. |
 | `INV-WEB-01` | Frontend & SDK | MUST | No Passive Loading Banners | #nodus-page SSR islands + prefetch.rs 0 ms cache-hit commit with skeleton placeholders only on cold/backfill SSR. |
 | `INV-WEB-02` | Frontend & SDK | MUST | nodus-ui Guard Suite | cargo test -p nodus-ui passes a11y, button, typography, blurhash, and sensitive-overlay guard tests. |

@@ -1,6 +1,6 @@
 ---
 title: "2.1 Deployment Path 1: Nodus AIO"
-description: Deep single-host deployment guide for nodus-aio using Docker or Podman (rootful and rootless), SELinux labeling, Quadlet supervision, backups, upgrades, and graduation criteria.
+description: Deep single-host deployment guide for nodus-aio using Docker or Podman (rootful and rootless), SELinux labeling, podman-restart.service supervision, backups, upgrades, and graduation criteria.
 ---
 
 import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
@@ -97,7 +97,7 @@ flowchart TD
      </TabItem>
      <TabItem label="Podman">
        ```sh
-       # Rootful Podman (SELinux-enforcing safe with label=disable for the socket)
+       # Rootful Podman (runs containers as root, binds 80/443 directly)
        sudo podman run -d --name nodus-aio-master --restart unless-stopped \
          --security-opt label=disable \
          -p 127.0.0.1:8080:8080 \
@@ -107,6 +107,9 @@ flowchart TD
          -v nodus-aio-sockets:/var/run/app:Z \
          -v nodus-aio-caddy:/etc/caddy:Z \
          ghcr.io/nodus-social/nodus-aio:latest
+
+       # Enable boot-time restarts for --restart policies (rootful)
+       sudo systemctl enable --now podman-restart.service
 
        # Rootless Podman alternative (run as your unprivileged user)
        podman run -d --name nodus-aio-master --restart unless-stopped \
@@ -118,39 +121,14 @@ flowchart TD
          -v nodus-aio-sockets:/var/run/app:Z \
          -v nodus-aio-caddy:/etc/caddy:Z \
          ghcr.io/nodus-social/nodus-aio:latest
+
+       # Enable boot-time restarts for --restart policies (rootless)
+       systemctl --user enable --now podman-restart.service
        ```
+
+       Docker's daemon handles `--restart unless-stopped` across reboots natively (no systemd unit needed). Podman is daemonless, so enabling `podman-restart.service` starts containers carrying `--restart` policies on boot—without using a Quadlet unit that could race against `nodus-aio`'s self-restart/self-update (`allow_master_self_update`).
      </TabItem>
    </Tabs>
-
-   <Aside type="tip" title="Supervise nodus-aio-master with Podman Quadlet">
-     For Podman 4.4+, place a unit file at `/etc/containers/systemd/nodus-aio-master.container` (rootful) or `~/.config/containers/systemd/nodus-aio-master.container` (rootless) so systemd manages restarts across reboots instead of `--restart unless-stopped`:
-
-     ```ini
-     [Unit]
-     Description=Nodus AIO Master Container
-     After=podman.socket
-     Requires=podman.socket
-
-     [Container]
-     Image=ghcr.io/nodus-social/nodus-aio:latest
-     ContainerName=nodus-aio-master
-     SecurityLabelDisable=true
-     PublishPort=127.0.0.1:8080:8080
-     Environment=DOCKER_SOCKET=/var/run/docker.sock
-     Volume=%t/podman/podman.sock:/var/run/docker.sock:Z
-     Volume=nodus-aio-state.volume:/var/lib/nodus-aio:Z
-     Volume=nodus-aio-sockets.volume:/var/run/app:Z
-     Volume=nodus-aio-caddy.volume:/etc/caddy:Z
-
-     [Service]
-     Restart=always
-
-     [Install]
-     WantedBy=default.target
-     ```
-
-     Run `systemctl --user daemon-reload && systemctl --user start nodus-aio-master`. For rootful Quadlets, replace `%t/podman/podman.sock` with `/run/podman/podman.sock` and drop `--user`.
-   </Aside>
 
 4. **Read the generated setup passphrase**
 

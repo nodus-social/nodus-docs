@@ -51,6 +51,17 @@
       <arg name="lease_id" type="string" summary="Owned active lease" />
       <arg name="after_seq" type="uint64" optional="true" summary="Resume cursor" />
     </request>
+    <request name="open_session" method="GET" path="/federation/sync/v1/session"
+      errors="sync_error_body"
+      summary="Open multiplexed multi-lease WS/WebTransport session with credits, ACK windows, and zstd negotiation" />
+    <request name="ack_lease" method="POST" path="/federation/sync/v1/leases/{lease_id}/ack"
+      returns="json" errors="sync_error_body"
+      summary="Submit contiguous ACK watermark and selective NACK ranges for SSE/HTTP-fallback peers">
+      <arg name="lease_id" type="string" summary="Owned active lease" />
+      <arg name="ack_through_seq" type="uint64" summary="Contiguous applied watermark" />
+      <arg name="nack_ranges" type="array" element="seq_range"
+        summary="Bounded missing sequence holes" />
+    </request>
     <request name="pull_snapshot" method="POST" path="/federation/sync/v1/snapshot"
       returns="json" errors="sync_error_body"
       summary="Paginate public-only baseline state anchored at snapshot_seq">
@@ -71,6 +82,16 @@
     <event name="stream_heartbeat" summary="15s keep-alive carrying head_seq for drift detection">
       <arg name="head_seq" type="uint64" summary="Current provider log head" />
       <arg name="ts" type="timestamp" summary="Server UTC timestamp" />
+    </event>
+    <event name="stream_paused"
+      summary="Per-lease pause notice emitted when receiver frame or byte credits reach zero">
+      <arg name="lease_id" type="string" summary="Paused lease identifier" />
+      <arg name="head_seq" type="uint64" summary="Current provider log head" />
+      <arg name="reason" type="string" summary="Pause cause (e.g. credits_exhausted)" />
+    </event>
+    <event name="stream_nack_batch"
+      summary="Selective retransmission fulfilling a missing range from ack_window_request">
+      <arg name="batch" type="ref" ref="delta_batch" summary="Retransmitted delta_batch" />
     </event>
   </interface>
 </protocol>

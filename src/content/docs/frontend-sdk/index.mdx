@@ -16,7 +16,7 @@ flowchart TD
   State -->|"subscribe Handles"| View
   State --> Proto["nodus-protocol (HTTP / SSE / WS)"]
   Proto --> API["nodus-backend (nodus-api :3000)"]
-  API --> Store["PostgreSQL + pgvector"]
+  API --> Store["PostgreSQL"]
 ```
 
 Read the diagram from bottom to top on a page load, and from top to bottom on a user interaction:
@@ -39,7 +39,7 @@ Splitting the client stack into separate crates is not ceremony — it prevents 
 | `nodus-web` | Leptos routes, `#nodus-page` islands, `WebPersistence`, `Memo::new` bridges, `nodus-ui` | Direct `nodus-mastodon` calls, scoring math, uncached fetches |
 
 <Aside type="note" title="Two Planes, One App">
-  The SDK separates the **data plane** (`InstanceApi`, targeting the user's own instance) from the **discovery plane** (`Discovery`, targeting the recommendation service). If `nodus-feeds` is unreachable or returns `426 client_too_old`, `SdkError::is_discovery_only()` ensures timelines, threads, search, and composing keep working untouched — only the Feed tab degrades.
+  The SDK separates the **data plane** (`InstanceApi`, targeting the user's own instance) from the **discovery plane** (`Discovery`). While legacy `nodus-feed` and `nodus-calc` are temporarily retired pending redesign, `SdkError::is_discovery_only()` guarantees timelines, threads, search, and composing keep working untouched.
 </Aside>
 
 ### Edition and Target Discipline
@@ -128,7 +128,7 @@ cargo test -p nodus-ui
 ```
 
 <Aside type="caution" title="Dependency Push Order">
-  Always push `sdk/` and `server-sdk/` **before** `recommender/`, `nodus-backend/`, and `web/`. Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and `nodus-backend@main`.
+  Always push `sdk/` and `server-sdk/` **before** `nodus-backend/` and `web/` (`recommender/` is archived pending redesign). Downstream CI workflows check out `sdk@main`, `server-sdk@main`, and `nodus-backend@main`.
 </Aside>
 
 <Aside type="tip" title="Cross-Book References">

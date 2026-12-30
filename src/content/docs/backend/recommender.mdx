@@ -1,9 +1,13 @@
 ---
-title: "7.3 Ranking, Similarity & Diversity Algorithms"
-description: Two-deployable architecture, inverse-popularity signals, linear account & post ranking formulas, decaying penalties, MMR diversity, and exploration.
+title: "7.3 Ranking, Similarity & Diversity Algorithms (Retired)"
+description: Retired design reference for the previous recommendation engine — inverse-popularity signals, linear account & post ranking formulas, decaying penalties, MMR diversity, and exploration.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
+
+<Aside type="caution" title="Temporarily retired pending recommendation engine redesign">
+  `nodus-feed` and `nodus-calc` are retired from active builds and deployments pending the recommendation engine redesign. The `nodus-recommender` workspace and algorithms documented below remain archived for reference during the redesign.
+</Aside>
 
 The sibling `recommender/` workspace (**Rust edition 2024**) powers personalized account and post discovery without touching `nodus-api`'s latency budget or shipping any scoring logic to the browser.
 

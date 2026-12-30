@@ -36,10 +36,10 @@ Every resilient system is defined less by the features it says *yes* to than by 
 
 ---
 
-## ADR 4: Single SQL Seam (`crates/store`), 10 Splitable Roles & `nodus` Umbrella Binary
+## ADR 4: Single SQL Seam (`crates/store`), 8 Active Splitable Roles & `nodus` Umbrella Binary
 
-- **Context:** Spreading SQL queries across HTTP handlers, workers, and federation code makes schema migrations treacherous. Splitting into 10 microservices on day one, on the other hand, punishes small self-hosters with operational complexity.
-- **Decision:** Enforce **`crates/store`** as the sole crate that names database tables and opens `PgPool`. Structure domain services behind clean traits/protobuf contracts so they run in-process inside the single **`nodus` umbrella binary** by default, yet deploy seamlessly as **10 specialized role images** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`) with PostgreSQL `FOR UPDATE SKIP LOCKED` as the durable queue.
+- **Context:** Spreading SQL queries across HTTP handlers, workers, and federation code makes schema migrations treacherous. Splitting into microservices on day one, on the other hand, punishes small self-hosters with operational complexity.
+- **Decision:** Enforce **`crates/store`** as the sole crate that names database tables and opens `PgPool`. Structure domain services behind clean traits/protobuf contracts so they run in-process inside the single **`nodus` umbrella binary** by default, yet deploy seamlessly as **8 active specialized role images** (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`) plus `nodus-web`, with PostgreSQL `FOR UPDATE SKIP LOCKED` as the durable queue. (`feed` and `calc` are temporarily retired pending the recommendation engine redesign.)
 - **Upside:** Easy day-one hosting (`nodus-aio` or single binary), crisp migration audits, and horizontal scaling without rewriting code. The service-boundary architecture reserves `--ipc=grpc` (Unix-socket gRPC) as the target CI contract mode alongside today's explicit gRPC URLs (`NODUS_DOCS_GRPC_URL`, `NODUS_PROPAGATOR_GRPC_URL`).
 - **Trade-off accepted:** Maintaining protobuf definitions and thin in-process/gRPC adapters per domain boundary, plus one-way crate discipline in every PR.
 

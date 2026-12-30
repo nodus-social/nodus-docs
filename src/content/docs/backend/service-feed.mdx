@@ -1,9 +1,13 @@
 ---
-title: 7.1 Developing nodus-feed
-description: How crates/feed and services/feed bridge the edition-2021 backend shell to recommender/crates/feeds (edition 2024), ENGINE_SCHEMA, and TokenSealer.
+title: 7.1 Developing nodus-feed (Retired)
+description: Retired reference on how crates/feed and services/feed bridged the edition-2021 backend shell to recommender/crates/feeds (edition 2024), ENGINE_SCHEMA, and TokenSealer.
 ---
 
 import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+<Aside type="caution" title="Temporarily retired pending recommendation engine redesign">
+  `nodus-feed` and `nodus-calc` are retired from active builds and deployments pending the recommendation engine redesign. The `nodus-recommender` workspace remains archived for reference during the redesign.
+</Aside>
 
 `nodus-feed` is the read-heavy, stateless HTTP surface of the recommendation engine. It bridges two distinct Rust workspaces: the thin deployment shell in `nodus-backend` (**edition 2021**) and the actual routing, ranking, and OAuth token-sealing logic in `recommender/crates/feeds` (**edition 2024**).
 
@@ -99,4 +103,4 @@ RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-feed --all-targets -- -D wa
 cargo run -p nodus -- feed --dry-run
 ```
 
-Next: [7.2 Developing nodus-calc](../service-calc/).
+Next (archived reference): [7.2 Developing nodus-calc (Retired)](../service-calc/).

@@ -33,7 +33,7 @@ Every backend service runs pending migrations on startup inside a transaction, b
 
     # Prune old layers first if disk space is tight, then pull
     docker image prune -f
-    docker compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+    docker compose -f compose.yml pull api media scan prune docs propagator sync-provider sync-listener
 
     # Apply pending SQL migrations explicitly and exit
     docker compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
@@ -50,7 +50,7 @@ Every backend service runs pending migrations on startup inside a transaction, b
 
     # Prune old layers first if disk space is tight, then pull
     podman image prune -f
-    podman compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+    podman compose -f compose.yml pull api media scan prune docs propagator sync-provider sync-listener
 
     # Apply pending SQL migrations explicitly and exit
     podman compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
@@ -66,7 +66,7 @@ Every backend service runs pending migrations on startup inside a transaction, b
 
     # Prune old layers first if disk space is tight, then pull
     sudo podman image prune -f
-    sudo podman compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+    sudo podman compose -f compose.yml pull api media scan prune docs propagator sync-provider sync-listener
 
     # Apply pending SQL migrations explicitly and exit
     sudo podman compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
@@ -88,7 +88,7 @@ After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs
   <TabItem label="Docker">
     ```sh
     docker compose -f /etc/nodus/compose.yml up -d \
-      propagator docs sync-provider api media feed scan prune calc sync-listener
+      propagator docs sync-provider api media scan prune sync-listener
 
     # Verify readiness on the API listener
     curl -fsS http://127.0.0.1:3000/readyz
@@ -101,7 +101,7 @@ After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs
   <TabItem label="Podman (Rootless)">
     ```sh
     podman compose -f "$HOME/nodus/compose.yml" up -d \
-      propagator docs sync-provider api media feed scan prune calc sync-listener
+      propagator docs sync-provider api media scan prune sync-listener
 
     # Verify readiness on the API listener
     curl -fsS http://127.0.0.1:3000/readyz
@@ -114,7 +114,7 @@ After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs
   <TabItem label="Podman (Rootful)">
     ```sh
     sudo podman compose -f /etc/nodus/compose.yml up -d \
-      propagator docs sync-provider api media feed scan prune calc sync-listener
+      propagator docs sync-provider api media scan prune sync-listener
 
     # Verify readiness on the API listener
     curl -fsS http://127.0.0.1:3000/readyz
@@ -293,6 +293,6 @@ curl -fsS -X POST "https://nodus.example/api/v1/admin/media/recompute-blurhashes
 If you build Nodus images from source instead of pulling `ghcr.io/nodus-social/*`, always push repositories in dependency order because downstream CI checks out upstream `main`:
 
 1. `sdk/` and `server-sdk/` first
-2. `recommender/`, `nodus-backend/`, and `web/` second
+2. `nodus-backend/` and `web/` second (`recommender/` is archived pending redesign)
 
 **Next:** [4.2 Health Checks, Pruning & Troubleshooting →](../monitoring-and-maintenance/)

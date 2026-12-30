@@ -73,13 +73,12 @@ Quick fleet probe and log inspection:
 
 ## 3. gRPC `Control` Triggers on Background Workers
 
-`scan`, `prune`, `calc`, and `sync-listener` expose an optional gRPC `Control` service when `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` is set (never both). Use it to wake a worker immediately without waiting for its next timer tick:
+`scan`, `prune`, and `sync-listener` expose an optional gRPC `Control` service when `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` is set (never both). Use it to wake a worker immediately without waiting for its next timer tick:
 
 | Worker | Accepted `TriggerRequest.work` values | Effect |
 | --- | --- | --- |
 | `prune` | `""` or `"prune"` | Queues an immediate retention & NSP compaction pass |
 | `scan` | `""` or `"scan"` | Triggers an immediate scanner sweep |
-| `calc` | `""` or `"calc"` | Triggers a recommender maintenance tick |
 | `sync-listener` | `""`, `"sync"`, or `"reconcile"` | Triggers immediate NSP catch-up or Level 1 dedup reconciliation |
 
 Example trigger using `grpcurl` against a TCP telemetry bind (replace with `-unix /run/nodus/prune.sock` for socket mode):
@@ -121,7 +120,7 @@ Back up three things together — losing any one leaves a partial restore:
        ```
      </TabItem>
    </Tabs>
-2. **Environment & keys:** `/etc/nodus/nodus.env` (contains `TOKEN_ENC_KEY`), `/etc/nodus/keys/federation.pem`, and `/etc/nodus/Caddyfile`.
+2. **Environment & keys:** `/etc/nodus/nodus.env`, `/etc/nodus/keys/federation.pem`, and `/etc/nodus/Caddyfile`.
 3. **Media originals** (`NODUS_MEDIA_DIR`). Compressed variants can be regenerated from originals, so backing up originals first saves substantial storage.
 
 ### Verify Migrations & BlurHash Coverage
@@ -159,7 +158,6 @@ A small residual count of unreachable remote media rows is normal (for example, 
 | Streaming hangs or disconnects after 60 s | Reverse proxy buffering or short read timeout | Confirm `flush_interval -1` and `read_timeout 0` on `/api/v1/streaming*`, `/api/v1/stream/topics`, and `/federation/sync/v1/*`. |
 | Remote peers fail HTTP Signature checks | System clock drift or wrong/missing `NODUS_FEDERATION_KEY_PATH` | Verify NTP sync (`timedatectl status`), check key file permissions (`0600`, UID `10001`), and confirm `NODUS_BASE_URL` matches the public URL. |
 | All visitors share one rate-limit bucket / `429` | Missing or wrong `NODUS_TRUSTED_PROXIES` or `NODUS_INTERNAL_SOURCES` | Add Caddy's exact IP/CIDR to `NODUS_TRUSTED_PROXIES` and SSR host CIDR to `NODUS_INTERNAL_SOURCES` on every `api` replica. |
-| `feed` returns `503 sync_disabled` | `TOKEN_ENC_KEY` missing or invalid | Generate with `openssl rand -base64 32` (**no `NODUS_` prefix**) and persist in both `feed` and `calc`. |
 | Video uploads fail or stall | Missing `ffmpeg`/`ffprobe` or `libvpx` encoder | Run `ffmpeg -encoders \| grep libvpx` on the media host; keep `NODUS_MEDIA_VIDEO_CODEC=vp8` on CPU-only hosts. |
 | NSP peer receives `403` on full sync | `NODUS_SYNC_FULL_POLICY=allowlist` without peer domain | Add the approved peer domain (lowercase, comma-separated) to `NODUS_SYNC_FULL_ALLOWLIST` and restart `sync-provider`. |
 | NSP peer receives `410 cursor_expired` | Peer fell behind more than `NODUS_SYNC_EVENT_RETENTION_SECS` (7 days) | Expected behavior — the peer should re-bootstrap via `/snapshot` from the new `log_floor_seq`. |
@@ -168,6 +166,6 @@ A small residual count of unreachable remote media rows is normal (for example, 
 
 ## Continue to Chapter 5
 
-Now that you know how to deploy, upgrade, and monitor the fleet as a whole, explore the **service-by-service operations and distribution guide** for each of the 11 Nodus roles:
+Now that you know how to deploy, upgrade, and monitor the fleet as a whole, explore the **service-by-service operations and distribution guide** for each of the 9 active Nodus services:
 
 **Next:** [5.1 Service Distribution Matrix & Topology Patterns →](../services-overview/)

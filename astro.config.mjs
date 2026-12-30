@@ -51,7 +51,7 @@ export default defineConfig({
                   },
                   { label: "2.2 Feature Tour: A Day on Nodus", slug: "overview/features" },
                   {
-                    label: "2.3 Discovery & Privacy-Preserving Recommendations",
+                    label: "2.3 Discovery & Recommendations (Retired)",
                     slug: "overview/recommendations",
                   },
                 ],
@@ -169,10 +169,10 @@ export default defineConfig({
                     ],
                   },
                   {
-                    label: "5.6 Recommendation Services",
+                    label: "5.6 Recommendation Services (Retired)",
                     items: [
                       {
-                        label: "5.6.1 nodus-feed & nodus-calc",
+                        label: "5.6.1 nodus-feed & nodus-calc (Retired)",
                         slug: "hosting/service-recommender",
                       },
                     ],
@@ -359,12 +359,12 @@ export default defineConfig({
                 ],
               },
               {
-                label: "Chapter 7: Recommendation Services (feed & calc)",
+                label: "Chapter 7: Recommendation Services (Retired)",
                 items: [
-                  { label: "7.1 Developing nodus-feed", slug: "backend/service-feed" },
-                  { label: "7.2 Developing nodus-calc", slug: "backend/service-calc" },
+                  { label: "7.1 Developing nodus-feed (Retired)", slug: "backend/service-feed" },
+                  { label: "7.2 Developing nodus-calc (Retired)", slug: "backend/service-calc" },
                   {
-                    label: "7.3 Ranking, Similarity & Diversity Algorithms",
+                    label: "7.3 Ranking, Similarity & Diversity Algorithms (Retired)",
                     slug: "backend/recommender",
                   },
                 ],

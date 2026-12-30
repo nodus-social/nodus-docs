@@ -91,7 +91,7 @@ Running a traditional instance often means maintaining a Ruby on Rails web serve
 ### How Nodus solves it end-to-end
 
 - **One language, predictable memory:** Native compiled Rust binaries built on `axum`, `tokio`, `sqlx`, and `tonic` deliver low memory usage and fast cold starts without garbage-collection pauses or dual Ruby/Node runtimes.
-- **Scale only when you need to:** Start with the single **`nodus` umbrella binary** (or the guided **`nodus-aio`** wizard) backed by PostgreSQL. When traffic grows, deploy the exact same crates as **10 specialized role images** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`).
+- **Scale only when you need to:** Start with the single **`nodus` umbrella binary** (or the guided **`nodus-aio`** wizard) backed by PostgreSQL. When traffic grows, deploy the exact same crates as **8 active specialized role images** (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`) plus `nodus-web`. (`feed` and `calc` are temporarily retired pending redesign.)
 - **Postgres as the durable queue:** Background jobs use `FOR UPDATE SKIP LOCKED` leases inside PostgreSQL rather than requiring Kafka, RabbitMQ, or Sidekiq as a hard source of truth. Redis remains an optional coordination and pub/sub accelerator—if Redis restarts, timelines and jobs keep working.
 - **Machine-checked reliability:** Protocol specifications live in strict XML, compile into `protocol.json`, and are asserted directly in Rust tests across `server-sdk` and `nodus-backend`.
 

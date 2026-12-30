@@ -1,9 +1,13 @@
 ---
-title: "5.6.1 nodus-feed & nodus-calc (Discovery & Ranking)"
-description: Operational guide for nodus-feed (stateless HTTP) and nodus-calc (heavy crawler/compute worker) covering shared ENGINE_SCHEMA, TOKEN_ENC_KEY, RedisBudget scaling, kinds specialization, and optional omission.
+title: "5.6.1 nodus-feed & nodus-calc (Retired)"
+description: Retired operational reference for nodus-feed and nodus-calc pending the recommendation engine redesign.
 ---
 
 import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+<Aside type="caution" title="Temporarily retired pending recommendation engine redesign">
+  `nodus-feed` and `nodus-calc` are retired from active builds, container images, Compose files, and Nodus AIO (`per-role-v2`) pending the recommendation engine redesign. The `nodus-recommender` workspace remains archived for reference while the redesign is prepared. Active deployments run **8 backend role images + `nodus-web` (9 active services total)**.
+</Aside>
 
 Nodus's recommendation and discovery engine splits cleanly into two processes that communicate **exclusively through PostgreSQL (`ENGINE_SCHEMA`)** — never via direct HTTP calls — so either can be restarted, scaled, or omitted independently:
 

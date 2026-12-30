@@ -12,7 +12,7 @@ flowchart TD
   Op["Operator (SSH Tunnel)"] -->|"127.0.0.1:8080"| Master["nodus-aio-master"]
   Master -->|"engine socket"| Engine["Docker / Podman Engine"]
   Engine --> Caddy["caddy (:80 / :443)"]
-  Caddy -->|"Unix sockets /var/run/app"| Roles["api / media / feed / web"]
+  Caddy -->|"Unix sockets /var/run/app"| Roles["api / media / web"]
   Roles --> Pg["postgres:15-bookworm"]
 ```
 
@@ -169,24 +169,27 @@ Inside the unlocked wizard — and inside `nodus-web` at `/admin/aio` — the **
 
 ## Managed vs. Unmanaged Services & Preflight Verification
 
-Every stack role (`postgres`, `api`, `media`, `feed`, `scan`, `prune`, `calc`, `web`, `caddy`) defaults to **Managed by AIO**. Any role can be switched to **External / Unmanaged** in the **Services (Managed vs. Unmanaged)** card (persisted in `config.json` with full backwards compatibility for older configs).
+Every stack role (`postgres`, `api`, `media`, `scan`, `prune`, `web`, `caddy`) defaults to **Managed by AIO**. Any role can be switched to **External / Unmanaged** in the **Services (Managed vs. Unmanaged)** card (persisted in `config.json` with full backwards compatibility for older configs).
 
 - **External PostgreSQL:** Switch `postgres` to **External / Unmanaged** and supply `host` (hostname, IPv4, or IPv6), `port` (default `5432`), `database`, `username`, `password` (write-only; leaving it blank preserves the stored password), and `ssl_mode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`). AIO omits creating `nodus-aio-postgres` and `postgres_volume`, and wires every managed backend container's `NODUS_DATABASE_URL` directly to the external server.
-- **External HTTP-routed roles (`api`, `media`, `feed`, `web`):** Supply a required `external_url` (`host:port`, `[ipv6]:port`, `http://...`, or `https://...`). Caddy routes to the external upstream instead of `/var/run/app/*.sock` via templated `{{API_UPSTREAM}}`, `{{MEDIA_UPSTREAM}}`, `{{FEED_UPSTREAM}}`, and `{{WEB_UPSTREAM}}` placeholders. When `api` is unmanaged and `web` is managed, AIO automatically configures `NODUS_HYDRATE_URL` on `nodus-web`.
-- **Optional external auxiliary roles (`scan`, `prune`, `calc`, `caddy`):** May leave `external_url` blank (preflight emits a non-blocking warning) or supply a telemetry/ingress address for reachability verification. Only managed roles (and unmanaged roles with an explicit `external_url`) are included in `NODUS_TELEMETRY`.
+- **External HTTP-routed roles (`api`, `media`, `web`):** Supply a required `external_url` (`host:port`, `[ipv6]:port`, `http://...`, or `https://...`). Caddy routes to the external upstream instead of `/var/run/app/*.sock` via templated `{{API_UPSTREAM}}`, `{{MEDIA_UPSTREAM}}`, and `{{WEB_UPSTREAM}}` placeholders. When `api` is unmanaged and `web` is managed, AIO automatically configures `NODUS_HYDRATE_URL` on `nodus-web`.
+- **Optional external auxiliary roles (`scan`, `prune`, `caddy`):** May leave `external_url` blank (preflight emits a non-blocking warning) or supply a telemetry/ingress address for reachability verification. Only managed roles (and unmanaged roles with an explicit `external_url`) are included in `NODUS_TELEMETRY`.
 
 <Aside type="note" title="Deployment Completeness Gate & Live Type/Status Preflight">
   Before `POST /api/stack/start` or `POST /api/stack/update` stops or removes **any** running container, AIO runs a static completeness check plus concurrent live probes (5 s timeout each) against every configured external service:
 
-  - **Completeness:** Rejects deploying with all 9 roles unmanaged, missing external Postgres fields, invalid `ssl_mode`, missing `external_url` on unmanaged `api`/`media`/`feed`/`web`, or characters disallowed in Caddyfiles/URLs.
+  - **Completeness:** Rejects deploying with all 7 roles unmanaged, missing external Postgres fields, invalid `ssl_mode`, missing `external_url` on unmanaged `api`/`media`/`web`, or characters disallowed in Caddyfiles/URLs.
   - **`postgres` probe:** Speaks the PostgreSQL v3.0 wire protocol (`SSLRequest` + `StartupMessage`), guards against non-Postgres banner protocols (e.g. SSH starting with `S`), enforces TLS support when `ssl_mode` requires it, and surfaces SQLSTATE rejections (`3D000`, `28P01`, `57P03`).
-  - **`api` probe:** Verifies `GET /readyz` (`200`), `GET /api/v1/meta` (`api: "1"` + `contract`), and `GET /api/v1/instance` (`200` JSON object) — detecting mispointed `nodus-feed` / `nodus-media` / `nodus-web` endpoints.
+  - **`api` probe:** Verifies `GET /readyz` (`200`), `GET /api/v1/meta` (`api: "1"` + `contract`), and `GET /api/v1/instance` (`200` JSON object) — detecting mispointed `nodus-media` / `nodus-web` endpoints.
   - **`media` probe:** Verifies `GET /media/openapi.json` (`openapi` + media paths), falling back to `GET /media/default-avatar.png` (`image/png`) for older builds.
-  - **`feed` probe:** Verifies `GET /readyz` (`status: "ok"`, `database: true`), `GET /api/v1/meta` (`feed_accounts` + `sync_token`), and confirms `/api/v1/instance` does **not** return `200` JSON.
   - **`web` probe:** Verifies `GET /healthz` (`status: "ok"`) and `GET /sw.js` (`javascript` content-type).
-  - **`scan` / `prune` / `calc` / `caddy`:** TCP or HTTP reachability when `external_url` is set; warning otherwise.
+  - **`scan` / `prune` / `caddy`:** TCP or HTTP reachability when `external_url` is set; warning otherwise.
 
   Click **Check deployment & external services** (`POST /api/preflight`) in the wizard or `/admin/aio` to test draft changes before saving or starting.
+</Aside>
+
+<Aside type="note" title="Recommender roles removed in per-role-v2">
+  `nodus-feed` and `nodus-calc` were removed from Nodus AIO in stack revision `per-role-v2` pending the recommendation engine redesign. Existing deployments running `per-role-v1` show `outdated_stack: true` until updated, and legacy `token-enc-key` files in `nodus-aio-state` are no longer required.
 </Aside>
 
 ## Managing AIO from Inside `nodus-web` (`/admin/aio`)
@@ -202,16 +205,16 @@ See [5.2.3 nodus-web](../service-web/#aio-management-bridge-adminaio) for the st
 
 ## Internal Unix Socket Bridge & Managed Volumes
 
-All sibling containers carry `nodus.aio.managed=true`, `nodus.aio.role=<role>`, and `nodus.aio.revision=per-role-v1`. Only `caddy` publishes host ports; backend services communicate over shared Unix sockets under `/var/run/app`, eliminating internal TCP port collisions and loopback overhead:
+All sibling containers carry `nodus.aio.managed=true`, `nodus.aio.role=<role>`, and `nodus.aio.revision=per-role-v2`. Only `caddy` publishes host ports; backend services communicate over shared Unix sockets under `/var/run/app`, eliminating internal TCP port collisions and loopback overhead:
 
-- **Ingress sockets:** `api.sock`, `media.sock`, `feed.sock`, `shell.sock`.
-- **Telemetry / control sockets:** `api-telemetry.sock`, `media-telemetry.sock`, `feed-telemetry.sock`, `scan.sock`, `prune.sock`, `calc.sock`.
+- **Ingress sockets:** `api.sock`, `media.sock`, `shell.sock`.
+- **Telemetry / control sockets:** `api-telemetry.sock`, `media-telemetry.sock`, `scan.sock`, `prune.sock`.
 
 Non-root services run as UID `10001` (`nodus`). Caddy runs as root inside its container to bind ports `80`/`443` (under rootless Podman, UID `0` inside the user namespace maps safely to your unprivileged host user).
 
 | Volume | Mounted at | Purpose |
 | --- | --- | --- |
-| `nodus-aio-state` | master `/var/lib/nodus-aio` | Config, passphrase, generated DB password, and `TOKEN_ENC_KEY` |
+| `nodus-aio-state` | master `/var/lib/nodus-aio` | Config, passphrase, and generated DB password (legacy `token-enc-key` is no longer required) |
 | `nodus-aio-sockets` | master + services + caddy `/var/run/app` | Shared Unix domain sockets |
 | `nodus-aio-caddy` | master + caddy `/etc/caddy` | Generated Caddyfile (read-only inside Caddy) |
 | `nodus-aio-data` | services + web `/var/lib/nodus` | Uploaded media, variants, sessions, app state |
@@ -232,7 +235,7 @@ Before major upgrades or host maintenance, back up three pieces together (`nodus
     docker exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
       > "/var/backups/nodus-aio/db-$TS.dump"
 
-    # 2. Master config & TOKEN_ENC_KEY
+    # 2. Master config & DB password
     docker run --rm -v nodus-aio-state:/src:ro -v /var/backups/nodus-aio:/dst alpine \
       tar czf "/dst/state-$TS.tar.gz" -C /src .
 
@@ -250,7 +253,7 @@ Before major upgrades or host maintenance, back up three pieces together (`nodus
     podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
       > "$HOME/backups/nodus-aio/db-$TS.dump"
 
-    # 2. Master config & TOKEN_ENC_KEY
+    # 2. Master config & DB password
     podman run --rm -v nodus-aio-state:/src:ro,Z -v "$HOME/backups/nodus-aio:/dst:Z" alpine \
       tar czf "/dst/state-$TS.tar.gz" -C /src .
 
@@ -268,7 +271,7 @@ Before major upgrades or host maintenance, back up three pieces together (`nodus
     sudo podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
       | sudo tee "/var/backups/nodus-aio/db-$TS.dump" >/dev/null
 
-    # 2. Master config & TOKEN_ENC_KEY
+    # 2. Master config & DB password
     sudo podman run --rm -v nodus-aio-state:/src:ro,Z -v /var/backups/nodus-aio:/dst:Z alpine \
       tar czf "/dst/state-$TS.tar.gz" -C /src .
 
@@ -308,6 +311,6 @@ Move from Nodus AIO to [2.2 Multi-Role Production Topology](../multi-role/) when
 - You want **Git-managed Compose or Quadlet files** instead of a wizard state volume, or you need to deploy `sync-provider`, `sync-listener`, `docs`, and `propagator` on separate subnets.
 - You want **Valkey** or multi-host PITR/HA PostgreSQL clusters beyond a single external Postgres endpoint.
 
-To migrate without losing data — preserving PostgreSQL, uploaded media, `TOKEN_ENC_KEY`, and config (per-account ActivityPub keys live inside Postgres and migrate automatically with `pg_dump`) — follow [2.3 Migrating from Nodus AIO to Multi-Role Containers](../migrating-aio-to-multi-role/).
+To migrate without losing data — preserving PostgreSQL, uploaded media, and config (per-account ActivityPub keys live inside Postgres and migrate automatically with `pg_dump`) — follow [2.3 Migrating from Nodus AIO to Multi-Role Containers](../migrating-aio-to-multi-role/).
 
 **Next:** [2.2 Deployment Path 2: Multi-Role Containers →](../multi-role/)

@@ -1,9 +1,13 @@
 ---
-title: 7.2 Developing nodus-calc
-description: Architecture of crates/calc, services/calc, and recommender/crates/calculator — Worker, Registry::standard, 15-min Maintenance, RedisBudget, and adding jobs.
+title: 7.2 Developing nodus-calc (Retired)
+description: Retired reference on crates/calc, services/calc, and recommender/crates/calculator — Worker, Registry::standard, 15-min Maintenance, RedisBudget, and adding jobs.
 ---
 
 import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+<Aside type="caution" title="Temporarily retired pending recommendation engine redesign">
+  `nodus-feed` and `nodus-calc` are retired from active builds and deployments pending the recommendation engine redesign. The `nodus-recommender` workspace remains archived for reference during the redesign.
+</Aside>
 
 `nodus-calc` is the background computation and crawling worker for the recommendation engine. Like `nodus-feed`, it pairs a thin **edition 2021** shell (`nodus-backend/crates/calc`) with the **edition 2024** engine library (`recommender/crates/calculator`). It never serves HTTP traffic and never calls `nodus-feed` directly — the Postgres `job` table is the only hand-off between them.
 
@@ -114,4 +118,4 @@ RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-calc --all-targets -- -D wa
 cargo run -p nodus -- calc --dry-run
 ```
 
-Next: [7.3 Ranking, Similarity & Diversity Algorithms](../recommender/).
+Next (archived reference): [7.3 Ranking, Similarity & Diversity Algorithms (Retired)](../recommender/).

@@ -127,7 +127,7 @@ curl -s 'https://nodus.example/api/openapi.json?layer=misskey' | jq '.paths | ke
 | --- | --- | --- |
 | New server, old client | Server emits additive fields; client ignores unknown keys (`serde` default) | Seamless — no reload required |
 | Old server, new client | Client reads `meta.contract` and `meta.features`, hiding unserved UI doors | Graceful feature degradation |
-| `min_contract` > client contract | Server returns HTTP `426 client_too_old` | `SdkError::ClientTooOld` degrades only Feed tab; timelines keep working |
+| `min_contract` > client contract | Server returns HTTP `426 client_too_old` | `SdkError::ClientTooOld` degrades only discovery/Feed features; timelines keep working |
 | New server capability unknown to SDK | Stored in `Capabilities::unknown`, never a parse failure | Older clients keep operating normally |
 
 ## How Error Mapping Preserves Compatibility
@@ -145,7 +145,7 @@ curl -s 'https://nodus.example/api/openapi.json?layer=misskey' | jq '.paths | ke
 | Existing Mastodon client sees empty Feed or missing Nodus tab | Expected — Mastodon clients only query `/api/v1/*` compatibility endpoints | Users can open `nodus-web` for canonical Feed/Groups/Libraries features |
 | `nodus-web` hides admin door for an admin user on Mastodon | Token lacks role metadata or session is on Misskey (`/api/i` `isAdmin` not yet read) | Verify `role` on `verify_credentials`; Misskey intentionally fails closed |
 | `nodus-docs` flags `api` service as drifted | Rolling deploy left `api1` and `api2` on different `NODUS_BUILD_SHA` builds | Finish rolling restart so all replicas push matching `(service, version)` |
-| Client treats `/api/v1/meta` as having only 3 features | Reverse proxy routed `/api/v1/meta` to `nodus-feed` instead of `nodus-api` | Remove `/api/v1/meta` from the `@feed` matcher in Caddy |
+| Client treats `/api/v1/meta` as having only 3 features | Reverse proxy routed `/api/v1/meta` to a legacy `nodus-feed` service (retired) instead of `nodus-api` | Ensure `/api/v1/meta` routes to `nodus-api` and remove any legacy `@feed` matcher in Caddy |
 | Remote follower count shows `10` for a large Misskey user | First page caps synchronous backfill at `10` while background walk runs | Check `x-nodus-backfill: pending` header and display real server total |
 
 ---

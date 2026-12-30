@@ -23,17 +23,15 @@ nodus <role> [--dry-run]
 | --- | --- | --- |
 | `api` | `nodus_server_api::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
 | `media-worker` | `nodus_server_media::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
-| `feed` | `nodus_server_feed::run` | `NODUS_BIND` (`0.0.0.0:3000`) |
 | `scan` | `nodus_server_scan::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
 | `prune` | `nodus_server_prune::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
-| `calc` | `nodus_server_calc::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
 | `docs` | `nodus_docs::run` | `NODUS_BIND` (`0.0.0.0:3006`) + `NODUS_DOCS_GRPC_BIND` (`0.0.0.0:3007`) |
 | `propagator` | `nodus_propagator::run` | `NODUS_BIND` (`0.0.0.0:3008`) + `NODUS_PROPAGATOR_GRPC_BIND` (`0.0.0.0:3009`) |
 | `sync-provider` | `nodus_sync_provider::run` | `NODUS_SYNC_PROVIDER_BIND` / `NODUS_BIND` (`0.0.0.0:3010`) |
 | `sync-listener` | `nodus_sync_listener::run` | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` (optional) |
 | `aio` | `api` + `media-worker` + `docs` + `propagator` | `NODUS_BIND`, `NODUS_MEDIA_BIND` (`:3003`), `NODUS_DOCS_BIND` (`:3006`), `NODUS_PROPAGATOR_BIND` (`:3008`) |
 
-`nodus aio` deliberately omits background workers (`scan`, `prune`, `calc`, `sync-listener`) so long-running loops stay in separate failure domains. Disable embedded `docs` or `propagator` in `aio` with `NODUS_AIO_DISABLE_DOCS=1` or `NODUS_AIO_DISABLE_PROPAGATOR=1`.
+`nodus aio` deliberately omits background workers (`scan`, `prune`, `sync-listener`) so long-running loops stay in separate failure domains. Disable embedded `docs` or `propagator` in `aio` with `NODUS_AIO_DISABLE_DOCS=1` or `NODUS_AIO_DISABLE_PROPAGATOR=1`. (`feed` and `calc` are temporarily retired pending the recommendation engine redesign.)
 
 ### Built-in CLI Flags
 
@@ -297,13 +295,11 @@ ReadOnlyPaths=/etc/nodus/keys
 WantedBy=multi-user.target
 ```
 
-Sibling roles (`feed`, `scan`, `calc`, `docs`, `propagator`) follow the exact same pattern:
+Sibling roles (`scan`, `docs`, `propagator`) follow the exact same pattern:
 
 | Unit | `ExecStart` | Typical Listener Env |
 | --- | --- | --- |
-| `nodus-feed.service` | `/usr/local/bin/nodus feed` | `NODUS_BIND=127.0.0.1:3002` |
 | `nodus-scan.service` | `/usr/local/bin/nodus scan` | `NODUS_TELEMETRY_SOCKET=/run/nodus/scan.sock` |
-| `nodus-calc.service` | `/usr/local/bin/nodus calc` | `NODUS_TELEMETRY_SOCKET=/run/nodus/calc.sock` |
 | `nodus-docs.service` | `/usr/local/bin/nodus docs` | `NODUS_BIND=127.0.0.1:3006` + `NODUS_DOCS_GRPC_BIND=127.0.0.1:3007` |
 | `nodus-propagator.service` | `/usr/local/bin/nodus propagator` | `NODUS_BIND=127.0.0.1:3008` + `NODUS_PROPAGATOR_GRPC_BIND=127.0.0.1:3009` |
 
@@ -318,11 +314,11 @@ sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local
 
 # 3. Reload and start units
 sudo systemctl daemon-reload
-sudo systemctl enable --now nodus-api nodus-media nodus-feed nodus-prune nodus-scan nodus-calc nodus-sync-provider nodus-sync-listener
+sudo systemctl enable --now nodus-api nodus-media nodus-prune nodus-scan nodus-sync-provider nodus-sync-listener
 ```
 
 To roll back a binary upgrade, keep a timestamped copy (`/usr/local/bin/nodus.bak-<ts>` and `/usr/local/bin/nodus-server.bak-<ts>`), atomically `mv -f` the backup back in place, and restart the affected units.
 
-**Why avoid `nodus aio` in production?** Running `aio` collapses `api`, `media-worker`, `docs`, and `propagator` into one failure domain and loses per-unit `CPUQuota=`, `MemoryMax=`, and restart isolation — while still requiring `feed`, `scan`, `prune`, `calc`, `sync-provider`, and `sync-listener` separately.
+**Why avoid `nodus aio` in production?** Running `aio` collapses `api`, `media-worker`, `docs`, and `propagator` into one failure domain and loses per-unit `CPUQuota=`, `MemoryMax=`, and restart isolation — while still requiring `scan`, `prune`, `sync-provider`, and `sync-listener` separately.
 
 **Next:** [3.1 Reverse Proxy, HTTP/3 & Streaming →](../ingress-and-http3/)

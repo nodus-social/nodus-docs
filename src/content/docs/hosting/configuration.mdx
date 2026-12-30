@@ -8,7 +8,7 @@ import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 Every Nodus service reads its configuration from environment variables at startup. Malformed numeric values, invalid codecs (`NODUS_MEDIA_VIDEO_CODEC`), half-configured bootstrap credentials, or invalid proxy CIDRs fail startup immediately with an error naming the offending variable.
 
 <Aside type="caution" title="Keep secrets out of images and Git">
-  Store `NODUS_DATABASE_URL`, `TOKEN_ENC_KEY`, `NODUS_OIDC_CLIENT_SECRET`, `NODUS_SMTP_PASSWORD`, `NODUS_VAPID_PRIVATE_KEY`, and `NODUS_FEDERATION_KEY_PATH` in root-readable env files (`chmod 0600`) or secret mounts.
+  Store `NODUS_DATABASE_URL`, `NODUS_OIDC_CLIENT_SECRET`, `NODUS_SMTP_PASSWORD`, `NODUS_VAPID_PRIVATE_KEY`, and `NODUS_FEDERATION_KEY_PATH` in root-readable env files (`chmod 0600`) or secret mounts.
 </Aside>
 
 <Tabs>
@@ -22,13 +22,13 @@ Every Nodus service reads its configuration from environment variables at startu
     | `NODUS_TITLE` | `Nodus` | `api`. Instance display title. |
     | `NODUS_DESCRIPTION` | empty | `api`. Instance description shown in metadata and SSR. |
     | `NODUS_CONTACT_EMAIL` | unset | `api`. Administrative contact email. |
-    | `NODUS_BIND` | `0.0.0.0:3000` | `api`, `media`, `feed`, `docs` (`:3006`), `propagator` (`:3008`), `sync-provider` (`:3010`). HTTP listen address (TCP or Unix socket path). |
+    | `NODUS_BIND` | `0.0.0.0:3000` | `api`, `media`, `docs` (`:3006`), `propagator` (`:3008`), `sync-provider` (`:3010`). HTTP listen address (TCP or Unix socket path). |
     | `NODUS_MEDIA_BIND` | `0.0.0.0:3003` | `nodus aio` only. Media listener address inside `aio`. |
     | `NODUS_DOCS_BIND` / `NODUS_DOCS_GRPC_BIND` | `0.0.0.0:3006` / `0.0.0.0:3007` | `docs` / `aio`. OpenAPI HTTP UI and internal gRPC ingest bind. |
     | `NODUS_DOCS_GRPC_URL` | unset | `api` and services. Target URL to push OpenAPI specs to `docs`. |
     | `NODUS_PROPAGATOR_BIND` / `NODUS_PROPAGATOR_GRPC_BIND` | `0.0.0.0:3008` / `0.0.0.0:3009` | `propagator` / `aio`. Micro-batched SSE and internal gRPC bind. |
     | `NODUS_PROPAGATOR_BATCH_MS` / `NODUS_PROPAGATOR_MAX_BATCH` | service default | `propagator`. Micro-batch flush window and max batch size. |
-    | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` | unset | Workers (`scan`, `prune`, `calc`, `sync-listener`). gRPC `Control` listener. **Set only one, not both.** |
+    | `NODUS_TELEMETRY_SOCKET` / `NODUS_TELEMETRY_BIND` | unset | Workers (`scan`, `prune`, `sync-listener`). gRPC `Control` listener. **Set only one, not both.** |
     | `NODUS_VALKEY_URL` | unset | `api`. Enables Valkey/Redis home timeline cache and invalidation pub/sub. |
     | `NODUS_VALKEY_CHANNEL` | service default | `api`. Override pub/sub channel name for Valkey invalidations. |
     | `NODUS_HOME_SHARDS` / `NODUS_HOME_SHARD_URLS` / `NODUS_HOME_CAP` | unset | `api`. Optional sharded Valkey home timeline cache tuning. |
@@ -48,7 +48,6 @@ Every Nodus service reads its configuration from environment variables at startu
     | `NODUS_REGISTRATIONS_OPEN` | `false` | `api`. Allow public sign-ups at `/auth/register`. |
     | `NODUS_REQUIRE_EMAIL_CONFIRMATION` | `false` | `api`. Require confirmed email before posting/following. **Requires `NODUS_SMTP_HOST`.** |
     | `NODUS_ACCOUNT_DELETE_GRACE_DAYS` | `30` | `api` / `prune`. Grace period before tombstone profile/key erasure. |
-    | `TOKEN_ENC_KEY` | unset | `feed`, `calc`. Base64 32-byte key sealing stored instance tokens (**no `NODUS_` prefix**). |
     | `NODUS_TRUSTED_PROXIES` | empty | `api` / HTTP listeners. Comma-separated CIDRs trusted to supply `X-Forwarded-For`. |
     | `NODUS_INTERNAL_SOURCES` | `127.0.0.1/32,::1/128` | `api`. Comma-separated CIDRs given the separate internal SSR rate-limit lane. |
     | `NODUS_OIDC_ISSUER` | unset | `api` (`crates/auth/src/oidc.rs`). OIDC issuer URL (enables SSO when paired with client ID/secret). |
@@ -111,6 +110,7 @@ Every Nodus service reads its configuration from environment variables at startu
 
 - **Invitations & approvals** are stored in Postgres (`0086_invites_and_oidc.sql`) and managed through the admin API/UI rather than static env vars.
 - **Email confirmation safety:** Setting `NODUS_REQUIRE_EMAIL_CONFIRMATION=true` without `NODUS_SMTP_HOST` intentionally exits at startup so you cannot lock users out silently. Existing credentials predating the `confirmed_at` column are treated as unconfirmed — backfill them before enabling the switch.
+- **Retired variable (`TOKEN_ENC_KEY`):** Legacy `TOKEN_ENC_KEY` (and AIO's `token-enc-key` state file) belonged to the retired `nodus-feed`/`nodus-calc` roles and is no longer required for active deployments.
 - **Per-replica rates:** Inbound rate limits and outbound fetch budgets are process-local. Divide per-process values by your `api` replica count when targeting a strict fleet ceiling.
 
 **Next:** [3.3 Security & Abuse Hardening →](../security-hardening/)

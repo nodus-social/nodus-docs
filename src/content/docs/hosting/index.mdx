@@ -23,7 +23,7 @@ This chapter helps you pick a topology that fits your team, hardware, runtime pr
 | **Ingress** | Managed Caddy container over Unix sockets in `/var/run/app` | Reverse proxy (Caddy) routing to HTTP/SSE/WS listeners | Host Caddy (or edge LXC proxy) forwarding to TCP ports or Unix sockets |
 | **Failure domains** | Per-role sibling containers supervised by one wizard | Independent restart policies, replicas, networks, and CPU/RAM caps | Per-unit `Restart=`, `ReadWritePaths=`, `MemoryMax=`, and `CPUQuota=` |
 | **Upgrades** | Wizard **Pull updates & restart** (`POST /api/stack/update`) | Rolling pull + `--migrate-only` + atomic `nodus-web` swap | Binary swap + `systemctl restart` per unit |
-| **Scale ceiling** | Single container host (1 stack per host) | Horizontal `api`, `media`, `web`, `sync-provider`, `feed`, and `calc` replicas | Vertical or split cleanly across LXC/VM hosts |
+| **Scale ceiling** | Single container host (1 stack per host) | Horizontal `api`, `media`, `web`, and `sync-provider` replicas | Vertical or split cleanly across LXC/VM hosts |
 
 ```mermaid
 flowchart TD
@@ -64,8 +64,8 @@ The table below reflects practical baselines for Nodus's Rust backend, Leptos SS
 
 ## When to Split Optional Dependencies
 
-- **PostgreSQL 15+** (with `pgvector` for recommender embeddings) is the **only hard dependency**. If Postgres is down, `/readyz` returns `503` and writes stop; timelines, sessions, job queues, and NSP v1 sync logs all live in Postgres.
-- **Valkey / Redis** (`NODUS_VALKEY_URL` / `REDIS_URL`) is optional for single-node setups. Without it, home timelines fall back cleanly to the pull path from Postgres. Add it once you run multiple `api` replicas or **more than one `nodus-calc` replica** (where shared `RedisBudget` protects remote instances from multiplied crawl rates).
+- **PostgreSQL 15+** is the **only hard dependency**. If Postgres is down, `/readyz` returns `503` and writes stop; timelines, sessions, job queues, and NSP v1 sync logs all live in Postgres.
+- **Valkey / Redis** (`NODUS_VALKEY_URL` / `REDIS_URL`) is optional for single-node setups. Without it, home timelines fall back cleanly to the pull path from Postgres. Add it once you run multiple `api` replicas for shared timeline caching and pub/sub invalidation.
 - **LibreTranslate** (`NODUS_TRANSLATE_URL`) is optional. It runs as a separate HTTP service (typically `http://<host>:5000/translate`) and caches translated HTML pieces in Postgres (`0087_translations.sql`).
 - **SMTP relay** (`NODUS_SMTP_HOST`) is optional. With it unset, new accounts are marked confirmed at creation; with `NODUS_REQUIRE_EMAIL_CONFIRMATION=true`, SMTP is mandatory and startup fails without it.
 
@@ -78,7 +78,7 @@ The table below reflects practical baselines for Nodus's Rust backend, Leptos SS
   </Card>
   <Card title="Part 2 — Installation" icon="rocket">
     - [2.1 Quick Start with Nodus AIO](./aio-quickstart/) — Wizard-driven Docker & Podman install.
-    - [2.2 Multi-Role Production Topology](./multi-role/) — All 10 backend images + `nodus-web` with Compose & Quadlets.
+    - [2.2 Multi-Role Production Topology](./multi-role/) — All 8 active backend images + `nodus-web` with Compose & Quadlets.
     - [2.3 Migrating from Nodus AIO to Multi-Role Containers](./migrating-aio-to-multi-role/) — Zero-data-loss graduation runbook.
     - [2.4 Fallback: Umbrella Binary & Systemd](./umbrella-and-systemd/) — Non-container fallback with `nodus <role>` CLI and systemd units.
   </Card>
@@ -92,12 +92,12 @@ The table below reflects practical baselines for Nodus's Rust backend, Leptos SS
     - [4.2 Health Checks, Pruning & Troubleshooting](./monitoring-and-maintenance/) — Probes, `nodus-prune`, gRPC triggers, and recovery.
   </Card>
   <Card title="Part 5 — Service-by-Service Operations" icon="list-format">
-    - [5.1 Service Distribution Matrix & Topology Patterns](./services-overview/) — 11-service reference matrix.
+    - [5.1 Service Distribution Matrix & Topology Patterns](./services-overview/) — 9-service active reference matrix.
     - [5.2.1 nodus-api](./service-api/) · [5.2.2 nodus-media](./service-media/) · [5.2.3 nodus-web](./service-web/)
     - [5.3.1 nodus-prune](./service-prune/) · [5.3.2 nodus-scan](./service-scan/)
     - [5.4.1 nodus-propagator](./service-propagator/) · [5.4.2 nodus-docs](./service-docs/)
     - [5.5.1 nodus-sync-provider](./service-sync-provider/) · [5.5.2 nodus-sync-listener](./service-sync-listener/)
-    - [5.6.1 nodus-feed & nodus-calc](./service-recommender/)
+    - [5.6.1 nodus-feed & nodus-calc (Retired)](./service-recommender/)
   </Card>
 </CardGrid>
 

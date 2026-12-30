@@ -12,7 +12,7 @@ Evaluating Fediverse software is not about declaring a single winner. Mastodon, 
 | Dimension | Mastodon | Misskey | Pleroma / Akkoma | Nodus |
 | --- | --- | --- | --- | --- |
 | **Backend runtime** | Ruby on Rails + Sidekiq + Node streaming | Node.js / TypeScript | Elixir / BEAM | **Rust** (`axum`, `tokio`, `sqlx`, `tonic`) |
-| **Architecture & deployment** | Web + Sidekiq + Streaming + PG + Redis | Monolith + PG + Redis | Single node + PG | **Nodus AIO** wizard, single **`nodus`** binary, or **10 split role images** |
+| **Architecture & deployment** | Web + Sidekiq + Streaming + PG + Redis | Monolith + PG + Redis | Single node + PG | **Nodus AIO** wizard, single **`nodus`** binary, or **8 active split role images** + `nodus-web` |
 | **Federation model** | Push-only ActivityPub | Push AP + Misskey native API | Push-only ActivityPub | **ActivityPub + Misskey hybrid backfill + Nodus Sync Protocol v1 (`nodus.sync.v1`)** |
 | **Unfollowed remote profiles** | Often sparse / partial | Rich native browsing | Partial | **10-item sync first page + polite persisted background walk** (`account_graph_backfill`) |
 | **Deleted unfollowed posts** | Often linger indefinitely | Native WS delete events | Often linger | **Outbox reconcile + thread `404`/`410` cleanup + TTL prune + NSP tombstones** |
@@ -21,7 +21,7 @@ Evaluating Fediverse software is not about declaring a single winner. Mastodon, 
 | **Web UX & SSR** | Client-side React SPA | Client-side Vue SPA | Client-side SPA | **Core-first Leptos SSR + WASM CSR** (`#nodus-page` islands, 0 ms warm prefetch) |
 | **Expressive features** | Favourites only; no decorations or `isCat` | Native reactions, MFM, decorations, roles, `isCat`, Drive | Emoji reactions; minimal profile flair | **Unicode & custom emoji reactions, avatar decorations, role badges, animated `isCat` ears, online status, live remote timelines** |
 | **Profile & graph filtering** | Basic API filters; mostly client-side | Native query endpoints | Basic Mastodon filters | **SQL-backed filters & sorting** (`only_media`, `mutuals`, `liked`, `boosted`), paginated by `10` with accurate totals |
-| **Recommendations & discovery** | Trends & directory | Antennas & explore | None built-in | **Optional `nodus-recommender`** (opt-in graph signals, diversity caps, privacy-first) |
+| **Recommendations & discovery** | Trends & directory | Antennas & explore | None built-in | **Redesign in progress** (legacy `nodus-recommender` temporarily retired) |
 | **Queue & infrastructure** | Sidekiq + Redis required | Bull/Redis required | Oban/PG | **Postgres `FOR UPDATE SKIP LOCKED` jobs**; Redis optional for pub/sub & coordination |
 | **Ecosystem maturity** | Very high (largest ecosystem) | High (strong JP & creator ecosystem) | Mature & battle-tested | **Younger & fast-moving** — smaller third-party plugin/theme catalog today |
 
@@ -31,7 +31,7 @@ Evaluating Fediverse software is not about declaring a single winner. Mastodon, 
 
 Mastodon splits its execution across Ruby (Rails + Sidekiq) and JavaScript (Node streaming), which demands substantial RAM even for modest communities. Misskey consolidates onto Node.js/TypeScript, simplifying the language story while keeping a single-threaded event loop model for heavy backend work. Pleroma/Akkoma proved that a compiled VM (BEAM/Elixir) can run a nimble instance on modest hardware.
 
-Nodus takes the systems-language route with **Rust**: compile-time checked SQL via `sqlx`, zero garbage-collection pauses, strict separation between stateless HTTP/API roles and background workers, and a database-backed job queue (`FOR UPDATE SKIP LOCKED`). Small communities can run the single `nodus` umbrella binary; growing instances can scale out into 10 independent container roles without rewriting a line of application code.
+Nodus takes the systems-language route with **Rust**: compile-time checked SQL via `sqlx`, zero garbage-collection pauses, strict separation between stateless HTTP/API roles and background workers, and a database-backed job queue (`FOR UPDATE SKIP LOCKED`). Small communities can run the single `nodus` umbrella binary; growing instances can scale out into 8 active backend container roles (plus `nodus-web`) without rewriting a line of application code.
 
 ### Federation Model
 
@@ -59,7 +59,7 @@ For moderation and operations, Nodus publishes an explicit closed capability mat
 
 ### Recommendations & Discovery
 
-Mastodon deliberately limits discovery to chronological trends and directories. Misskey gives power users manual Antennas. Nodus offers an **optional, separately deployable** `nodus-recommender` service (`nodus-feed` + `nodus-calc`). It never uses hidden ad-tech profiles or invasive tracking; it runs opt-in graph similarity with inverse-popularity damping, instance diversity caps, decaying dismissal penalties, and full export/deletion controls. If an operator omits it, Nodus still operates as a full standalone social instance.
+Mastodon deliberately limits discovery to chronological trends and directories. Misskey gives power users manual Antennas. Nodus's previous optional `nodus-recommender` service (`nodus-feed` + `nodus-calc`) is **temporarily retired pending a redesign**; see [2.3 Discovery & Recommendations (Retired)](../recommendations/) for the archived design principles (opt-in graph signals, diversity caps, decaying dismissal penalties, and zero ad-tech tracking). Today Nodus operates cleanly as a standalone social instance without `feed` or `calc`.
 
 ### Operations & Footprint
 

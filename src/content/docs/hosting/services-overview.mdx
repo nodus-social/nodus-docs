@@ -1,13 +1,13 @@
 ---
 title: "5.1 Service Distribution Matrix & Topology Patterns"
-description: Master distribution matrix for all 11 Nodus services covering statefulness, horizontal scaling, ports, optionality, and three reference topology patterns.
+description: Master distribution matrix for all 9 active Nodus services covering statefulness, horizontal scaling, ports, optionality, and three reference topology patterns.
 ---
 
 import { Aside } from "@astrojs/starlight/components";
 
-Nodus separates its runtime into **10 backend services plus the `nodus-web` SSR shell**. Each role compiles from the same workspace, runs as UID `10001` (`nodus`), and shares PostgreSQL as the single source of truth — allowing you to collapse everything onto one VPS or spread CPU-heavy transcoding, edge SSR, sync streams, and ranking workers across separate nodes.
+Nodus separates its runtime into **8 active backend services plus the `nodus-web` SSR shell** (9 active services total). Each role compiles from the same workspace, runs as UID `10001` (`nodus`), and shares PostgreSQL as the single source of truth — allowing you to collapse everything onto one VPS or spread CPU-heavy transcoding, edge SSR, and sync streams across separate nodes.
 
-## 11-Service Master Distribution Matrix
+## 9-Service Active Distribution Matrix
 
 | Service | Default Bind / Ports | Image / Binary | Statefulness | Horizontal Scaling | Required? | Primary Failure Impact |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -20,8 +20,10 @@ Nodus separates its runtime into **10 backend services plus the `nodus-web` SSR 
 | [`nodus-docs`](../service-docs/) | HTTP `:3006`, gRPC `:3007` | `nodus-backend-docs` | **In-memory** leases + archive dir | **1 replica** (unified drift view) | Optional | Swagger UI & drift dashboard unavailable |
 | [`nodus-sync-provider`](../service-sync-provider/) | `:3010` | `nodus-backend-sync-provider` | Stateless DB + in-memory fan-out hub | **Safe** (`from_seq` reconnects) | Optional (NSP v1) | Inbound peer sync streams & dedup stop |
 | [`nodus-sync-listener`](../service-sync-listener/) | Control gRPC only | `nodus-backend-sync-listener` | Persistent cursors in Postgres | **1 replica** per peer set | Optional (NSP v1) | Outbound peer sync pauses; falls back to AP |
-| [`nodus-feed`](../service-recommender/) | `:3000` (systemd `:3002`) | `nodus-backend-feed` | Stateless HTTP (`ENGINE_SCHEMA`) | **Safe** | Optional | Recommendation & browse feeds unavailable |
-| [`nodus-calc`](../service-recommender/) | Control gRPC only | `nodus-backend-calc` | DB queue + **RedisBudget** if >1 | **Safe with Redis** (`REDIS_URL`) | Optional | Feed refresh, crawling & ranking pause |
+
+<Aside type="caution" title="Retired services: nodus-feed & nodus-calc">
+  `nodus-feed` and `nodus-calc` are temporarily retired from active builds and deployments pending the recommendation engine redesign. Historical reference notes remain in [5.6.1 nodus-feed & nodus-calc (Retired)](../service-recommender/).
+</Aside>
 
 ## Three Reference Topology Patterns
 
@@ -37,13 +39,13 @@ flowchart TD
 
 - Run [Path 1: Nodus AIO](../aio-quickstart/) (Docker, rootless Podman, or rootful Podman) on one VPS.
 - All roles communicate over `/var/run/app/*.sock`; only Caddy binds `80`/`443`.
-- Omit optional `docs`, `feed`/`calc`, or LibreTranslate until you actually need them.
+- Omit optional `docs` or LibreTranslate until you actually need them.
 
 ### Pattern B: Edge-Web + Backend Split (25–500 Users)
 
 - **Edge host (LXC/VM):** Caddy (TLS + HTTP/3) + `nodus-ssr.service` (`/usr/local/bin/nodus-server` + `/srv/nodus`).
-- **Backend host:** 10 backend role containers via Compose or Podman Quadlet (`api`, `media`, `prune`, `scan`, `propagator`, `docs`, `sync-provider`, `sync-listener`, optional `feed` + `calc`).
-- **Database host:** Dedicated PostgreSQL 15+ (`pgvector`), optional Valkey, optional LibreTranslate.
+- **Backend host:** 8 active backend role containers via Compose or Podman Quadlet (`api`, `media`, `prune`, `scan`, `propagator`, `docs`, `sync-provider`, `sync-listener`).
+- **Database host:** Dedicated PostgreSQL 15+, optional Valkey, optional LibreTranslate.
 - Keeps large `nodus-web` asset bundles off tight backend root disks and isolates public TLS termination from DB credentials.
 
 ### Pattern C: Multi-Node Scaled Fleet (500+ Users or Relay)
@@ -51,10 +53,10 @@ flowchart TD
 - **Stateless edge pool:** Multiple Caddy + `nodus-web` nodes behind DNS/anycast or L4 LB.
 - **Horizontally scaled API & Media:** `2+` `nodus-api` replicas (Valkey required for shared home timeline fan-out), `2+` `nodus-media` replicas on shared NFS/RAID or rendezvous cluster mode (`NODUS_MEDIA_CLUSTER_TOKEN`), and `2+` `nodus-sync-provider` replicas.
 - **Singleton workers:** Exactly `1` replica each of `nodus-prune`, `nodus-scan`, `nodus-docs`, and `nodus-sync-listener`.
-- **Sticky / budget-coordinated services:** Keep `nodus-propagator` at `1` replica unless you configure consistent topic-hash routing on **both** publishers and Caddy. Always configure `REDIS_URL` (`RedisBudget`) before running `>1` `nodus-calc` replica.
+- **Sticky services:** Keep `nodus-propagator` at `1` replica unless you configure consistent topic-hash routing on **both** publishers and Caddy.
 
 <Aside type="tip" title="Always start with the smallest topology that isolates CPU spikes">
-  In practice, `nodus-media` (`ffmpeg`) and `nodus-calc` (crawling + ranking) are the first two services worth splitting onto separate CPU limits or hosts. Everything else runs comfortably on modest RAM until concurrent streaming or federation volume climbs steeply.
+  In practice, `nodus-media` (`ffmpeg`) is the first service worth splitting onto separate CPU limits or hosts. Everything else runs comfortably on modest RAM until concurrent streaming or federation volume climbs steeply.
 </Aside>
 
 **Next:** [5.2.1 nodus-api (Core API, Auth & Federation) →](../service-api/)

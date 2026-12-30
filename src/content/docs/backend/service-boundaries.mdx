@@ -12,7 +12,7 @@ Nodus is structured so that running everything in one process is effortless, whi
 Every deployed role pairs a **library crate** (implementing `run()` and `plan()`) with a tiny binary wrapper under `nodus-backend/services/`. Shared bootstrap concerns — structured logging, config parsing, Postgres pool preparation, optional telemetry/gRPC `Control` listeners, and graceful `SIGTERM` shutdown — live once in `crates/runtime`.
 
 ```rust
-// Conceptually identical across api, media, feed, scan, prune, calc,
+// Conceptually identical across api, media, scan, prune,
 // docs, propagator, sync-provider, and sync-listener:
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -24,16 +24,14 @@ Because `services/nodus` calls the exact same `run()` and `plan()` functions as 
 
 ## Published Role Images & Default Ports
 
-Nodus publishes **10 role images** from `nodus-backend`, plus the umbrella `nodus` binary:
+Nodus publishes **8 active role images** from `nodus-backend`, plus the umbrella `nodus` binary (`feed` and `calc` are temporarily retired pending the recommendation engine redesign):
 
 | Role | Binary / Library | Default Bind / Listener | Responsibility |
 | --- | --- | --- | --- |
 | `api` | `nodus-api` | `NODUS_BIND` (`0.0.0.0:3000`) | Mastodon API, ActivityPub inbox/outbox, auth/OIDC pages |
 | `media` | `nodus-media` (`media-worker`) | `NODUS_BIND` (`0.0.0.0:3000`, `aio`: `:3003`) | Media uploads, `ffmpeg`/`ffprobe` variants, BlurHash, blob serving |
-| `feed` | `nodus-feed` | `NODUS_BIND` (`0.0.0.0:3000`) | Client recommendation, browse, and sync surface |
 | `scan` | `nodus-scan` | Control socket / bind | Scanner sweeps for uploaded content and moderation checks |
 | `prune` | `nodus-prune` | Control socket / bind | Hourly media, tombstone, link-preview, remote-status & NSP compaction |
-| `calc` | `nodus-calc` | Control socket / bind | Background recommendation crawling, recompute, and retention |
 | `docs` | `nodus-docs` | HTTP `:3006`, gRPC `:3007` | Push-based gRPC OpenAPI aggregator and Swagger UI |
 | `propagator` | `nodus-propagator` | HTTP `:3008`, gRPC `:3009` | Micro-batched SSE update propagator over internal gRPC |
 | `sync-provider` | `nodus-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) provider (HTTP/SSE/WS) |
@@ -99,7 +97,7 @@ By keeping coalescing in `propagator` rather than inside every `api` replica, bu
 
 ## The `nodus` Umbrella Binary (`services/nodus`)
 
-Operators who prefer one binary instead of ten separate executables can invoke `nodus <role> [--dry-run]`:
+Operators who prefer one binary instead of eight separate executables can invoke `nodus <role> [--dry-run]`:
 
 ```sh
 # Print what a role would invoke and where it would bind, then exit 0
@@ -120,6 +118,6 @@ In `aio` mode, the umbrella binary starts the **listener** roles in one process:
 - `docs` on `NODUS_DOCS_BIND` (default `0.0.0.0:3006`, opt out with `NODUS_AIO_DISABLE_DOCS=1`)
 - `propagator` on `NODUS_PROPAGATOR_BIND` (default `0.0.0.0:3008`, opt out with `NODUS_AIO_DISABLE_PROPAGATOR=1`)
 
-Long-running worker loops (`scan`, `prune`, `calc`, and `sync-listener`) remain separate roles so they can be scheduled, paused, and restarted independently of user-facing HTTP traffic.
+Long-running worker loops (`scan`, `prune`, and `sync-listener`) remain separate roles so they can be scheduled, paused, and restarted independently of user-facing HTTP traffic.
 
 Next: [2.1 The SQL Seam, ULIDs & Materialized Timelines](../storage/).

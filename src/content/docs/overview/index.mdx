@@ -15,7 +15,7 @@ flowchart LR
   Users --> Api["nodus-api (REST + Stream)"]
   Web --> Sdk["nodus-sdk (State Machine)"]
   Sdk --> Api
-  Api --> Pg["PostgreSQL + pgvector"]
+  Api --> Pg["PostgreSQL"]
   Peers["Mastodon and Misskey"] --> Api
   NodusPeers["Nodus Peers (NSP v1)"] --> Pg
 ```
@@ -57,7 +57,7 @@ Every architectural and product choice across Nodus ties back to four foundation
 Depending on how you interact with the Fediverse, Nodus solves a different slice of the day-to-day problem:
 
 - **Everyday users** get fast page loads on mobile and desktop, accurate follower counts and SQL-powered profile filters, natural aspect-ratio media with BlurHash placeholders and per-image sensitivity toggles, built-in HTML-safe translation, and keyboard-first accessibility.
-- **Self-hosters and operators** can launch quickly with the **Nodus AIO** wizard (`nodus-aio`) or scale cleanly across **10 independent role containers** (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, and `sync-listener`)—or run the single `nodus` umbrella binary—without juggling Ruby workers and Node streaming daemons.
+- **Self-hosters and operators** can launch quickly with the **Nodus AIO** wizard (`nodus-aio`, 7 managed roles) or scale cleanly across **8 active backend role containers** (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, and `sync-listener`) plus `nodus-web`—or run the single `nodus` umbrella binary—without juggling Ruby workers and Node streaming daemons. (`nodus-feed` and `nodus-calc` are temporarily retired pending redesign.)
 - **Third-party client developers** can build directly against **`nodus-sdk`**, a framework-agnostic Rust state machine with canonical Nodus types and thin Mastodon and Misskey compatibility adapters.
 - **Protocol and backend engineers** get a clean one-way crate graph, a single SQL seam (`crates/store`), polite per-host federation backfill, and machine-checked XML specifications that compile into `protocol.json` and run directly inside Rust test suites.
 
@@ -76,7 +76,7 @@ The documentation is organized as **five progressive books**. Start at the top i
 | **Book 1** | **About Nodus** *(you are here)* | The problems Nodus solves, honest comparisons, a day-in-the-life feature tour, privacy-first discovery, the 6-repo map, and core architectural decisions. |
 | **Book 2** | [Server Hosting](../hosting/) | Quick-start deployment with `nodus-aio`, multi-role topology, reverse-proxy routing, environment configuration, backups, and upgrades. |
 | **Book 3** | [Protocols](../protocols/) | ActivityPub baseline, polite hybrid Misskey/AP federation, **Nodus Sync Protocol v1**, and machine-checked XML wire contracts. |
-| **Book 4** | [Backend Development](../backend/) | Workspace rules (including Rust 2021 invariants), service crates, SQL storage & migrations, backfill, media, auth security, and the recommender engine. |
+| **Book 4** | [Backend Development](../backend/) | Workspace rules (including Rust 2021 invariants), service crates, SQL storage & migrations, backfill, media, auth security, and archived recommender notes. |
 | **Book 5** | [Frontend, APIs & SDK](../frontend-sdk/) | HTTP/SSE/WS API surface, `nodus-sdk` state machine design, third-party client guide, `nodus-web` SSR/CSR architecture, accessibility, and mobile performance. |
 
 ## Recommended Reading Path in Book 1

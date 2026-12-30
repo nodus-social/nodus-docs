@@ -93,4 +93,4 @@ Key variables: `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_FE
 - **If `nodus-sync-listener` is down (or omitted):** Local timelines, posting, auth, media, and inbound ActivityPub continue normally. Outbound NSP streams pause until restarted; when `nodus-sync-listener` comes back, every peer resumes cleanly from its stored `last_applied_seq` (or automatically falls back to Level 1 reconciliation if the remote log rotated past `410 cursor_expired`).
 - **Recovery:** Check `NODUS_FEDERATION_KEY_PATH` permissions (`0600`, UID `10001`), inspect peer backoff messages in logs, restart, and optionally trigger `{"work":"reconcile"}`.
 
-**Next:** [5.6.1 nodus-feed & nodus-calc (Discovery & Ranking) →](../service-recommender/)
+**Continue to Book 3:** [Protocols & Federation →](../../protocols/) *(Archived reference: [5.6.1 nodus-feed & nodus-calc (Retired)](../service-recommender/))*

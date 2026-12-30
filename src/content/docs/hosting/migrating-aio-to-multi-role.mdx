@@ -1,6 +1,6 @@
 ---
 title: "2.3 Migrating from Nodus AIO to Multi-Role Containers"
-description: Zero-data-loss runbook for graduating a Nodus AIO stack to Multi-Role Docker Compose or Podman (Rootless/Rootful) Compose and Quadlets, including volume/secret mapping, PostgreSQL pgvector migration, verification, rollback, and cleanup.
+description: Zero-data-loss runbook for graduating a Nodus AIO stack to Multi-Role Docker Compose or Podman (Rootless/Rootful) Compose and Quadlets, including volume/secret mapping, PostgreSQL migration, verification, rollback, and cleanup.
 ---
 
 import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
@@ -25,10 +25,10 @@ flowchart LR
 | AIO Volume / File | Contains | Multi-Role Destination | Action |
 | --- | --- | --- | --- |
 | `nodus-aio-state` (`/var/lib/nodus-aio/config.json`) | `domain`, `base_url`, `title`, `description`, `contact_email`, `auth_secure_cookies`, `tls_mode` | `/etc/nodus/nodus.env` (or `$HOME/nodus/nodus.env`) | Copy exact values into `NODUS_*` variables |
-| `nodus-aio-state` (`/var/lib/nodus-aio/token-enc-key`) | Base64 32-byte key sealing `feed`/`calc` sync tokens | `TOKEN_ENC_KEY` in `nodus.env` (**no `NODUS_` prefix**) | Copy verbatim so sealed sync tokens remain readable |
+| `nodus-aio-state` (`/var/lib/nodus-aio/token-enc-key`) | Legacy key from `per-role-v1` (no longer required) | None | Optional archive only; `nodus-feed` & `nodus-calc` are retired |
 | `nodus-aio-state` (`/var/lib/nodus-aio/db-password`) | Generated password for the `nodus` Postgres role | `POSTGRES_PASSWORD` & `NODUS_DATABASE_URL` | Reuse or rotate cleanly for the new Postgres container |
 | `nodus-aio-state` (`/var/lib/nodus-aio/passphrase`) | AIO wizard unlock passphrase | None | Discard after cleanup |
-| `nodus-aio-postgres` (`postgres:15-bookworm`) | Full Nodus database cluster (including per-account AP keys) | `pg-data` volume (`pgvector/pgvector:pg15`) | Logical `pg_dump -Fc` → `pg_restore` (skip if already external) |
+| `nodus-aio-postgres` (`postgres:15-bookworm`) | Full Nodus database cluster (including per-account AP keys) | `pg-data` volume (`postgres:15-bookworm`) | Logical `pg_dump -Fc` → `pg_restore` (skip if already external) |
 | `nodus-aio-data` (`/var/lib/nodus/media` & `variants/`) | Uploaded originals, federated media & transcoded variants | `media-data` volume (`/var/lib/nodus/media`) | Archive and extract preserving UID `10001:10001` |
 | `nodus-aio-data` (`/var/lib/nodus/sessions.json`) | Active `nodus-web` login sessions | Optional `sessions.json` mount for `web` | Optional — copy to keep browser users signed in |
 | `nodus-aio-caddy-data` (`/var/lib/nodus/caddy`) | ACME TLS certificates & Caddy state | Multi-Role `caddy-data` volume (`/data`) | Optional — copy to avoid Let's Encrypt rate limits |
@@ -44,7 +44,7 @@ flowchart LR
 <Steps>
 1. **Inspect AIO state & check disk headroom**
 
-   Ensure you have enough free disk space for one `pg_dump` file plus a temporary tar copy of `nodus-aio-data`, and inspect the stored AIO config and `token-enc-key` without modifying any running container:
+   Ensure you have enough free disk space for one `pg_dump` file plus a temporary tar copy of `nodus-aio-data`, and inspect the stored AIO config and `db-password` without modifying any running container:
 
    <Tabs syncKey="container-runtime">
      <TabItem label="Docker">
@@ -54,7 +54,7 @@ flowchart LR
        mkdir -p "$STAGE" && chmod 0700 "$STAGE"
 
        docker run --rm -v nodus-aio-state:/state:ro alpine sh -c \
-         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+         'cat /state/config.json; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
        ```
      </TabItem>
      <TabItem label="Podman (Rootless)">
@@ -64,7 +64,7 @@ flowchart LR
        mkdir -p "$STAGE" && chmod 0700 "$STAGE"
 
        podman run --rm -v nodus-aio-state:/state:ro,Z alpine sh -c \
-         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+         'cat /state/config.json; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
        ```
      </TabItem>
      <TabItem label="Podman (Rootful)">
@@ -74,7 +74,7 @@ flowchart LR
        sudo mkdir -p "$STAGE" && sudo chmod 0700 "$STAGE"
 
        sudo podman run --rm -v nodus-aio-state:/state:ro,Z alpine sh -c \
-         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+         'cat /state/config.json; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
        ```
      </TabItem>
    </Tabs>
@@ -88,7 +88,7 @@ flowchart LR
        ```sh
        # Freeze all writers and ingress (keep postgres running for dump)
        docker stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
-         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+         nodus-aio-scan nodus-aio-prune
 
        # Take consistent custom-format Postgres dump (skip if using external Postgres)
        docker exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
@@ -102,7 +102,7 @@ flowchart LR
        ```sh
        # Freeze all writers and ingress (keep postgres running for dump)
        podman stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
-         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+         nodus-aio-scan nodus-aio-prune
 
        # Take consistent custom-format Postgres dump (skip if using external Postgres)
        podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
@@ -116,7 +116,7 @@ flowchart LR
        ```sh
        # Freeze all writers and ingress (keep postgres running for dump)
        sudo podman stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
-         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+         nodus-aio-scan nodus-aio-prune
 
        # Take consistent custom-format Postgres dump (skip if using external Postgres)
        sudo podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
@@ -167,7 +167,7 @@ flowchart LR
 
 4. **Prepare Multi-Role `nodus.env`, `Caddyfile`, `compose.yml` & `federation.pem`**
 
-   Create the declarative `compose.yml` from [2.2 Multi-Role Containers](../multi-role/) and `Caddyfile` from [3.1 Reverse Proxy, HTTP/3 & Streaming](../ingress-and-http3/). Populate `nodus.env` (`chmod 0600`) with values from AIO's `config.json`, `db-password`, and `token-enc-key`, plus the new Multi-Role networking settings:
+   Create the declarative `compose.yml` from [2.2 Multi-Role Containers](../multi-role/) and `Caddyfile` from [3.1 Reverse Proxy, HTTP/3 & Streaming](../ingress-and-http3/). Populate `nodus.env` (`chmod 0600`) with values from AIO's `config.json` and `db-password`, plus the new Multi-Role networking settings (legacy `token-enc-key` is no longer required):
 
    ```sh
    # Carried over verbatim from nodus-aio-state
@@ -177,7 +177,6 @@ flowchart LR
    NODUS_DESCRIPTION="..."
    NODUS_CONTACT_EMAIL="admin@nodus.example"
    NODUS_AUTH_SECURE_COOKIES=true
-   TOKEN_ENC_KEY=<value-from-token-enc-key>   # no NODUS_ prefix
    POSTGRES_PASSWORD=<value-from-db-password>
    NODUS_DATABASE_URL=postgres://nodus:<value-from-db-password>@postgres:5432/nodus
 
@@ -223,9 +222,9 @@ flowchart LR
      </TabItem>
    </Tabs>
 
-5. **Restore PostgreSQL (`pgvector`), load `media-data` & run `--migrate-only`**
+5. **Restore PostgreSQL, load `media-data` & run `--migrate-only`**
 
-   Start `postgres` (`pgvector/pgvector:pg15`) and `valkey`, enable the `vector` extension, restore the AIO dump, unpack `media/` and `variants/` into the Multi-Role `media-data` volume (with UID `10001:10001` ownership), and apply any pending migrations once:
+   Start `postgres` (`postgres:15-bookworm`) and `valkey`, restore the AIO dump, unpack `media/` and `variants/` into the Multi-Role `media-data` volume (with UID `10001:10001` ownership), and apply any pending migrations once:
 
    <Tabs syncKey="container-runtime">
      <TabItem label="Docker">
@@ -233,9 +232,7 @@ flowchart LR
        cd /etc/nodus
        docker compose up -d postgres valkey
 
-       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
-       docker compose exec -T postgres psql -U nodus -d nodus -c \
-         "CREATE EXTENSION IF NOT EXISTS vector;"
+       # Restore AIO database (skip if reusing external Postgres)
        docker compose exec -T postgres pg_restore -U nodus -d nodus \
          --no-owner --no-privileges < "$STAGE/nodus.dump"
 
@@ -256,9 +253,7 @@ flowchart LR
        cd "$HOME/nodus"
        podman compose up -d postgres valkey
 
-       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
-       podman compose exec -T postgres psql -U nodus -d nodus -c \
-         "CREATE EXTENSION IF NOT EXISTS vector;"
+       # Restore AIO database (skip if reusing external Postgres)
        podman compose exec -T postgres pg_restore -U nodus -d nodus \
          --no-owner --no-privileges < "$STAGE/nodus.dump"
 
@@ -279,9 +274,7 @@ flowchart LR
        cd /etc/nodus
        sudo podman compose up -d postgres valkey
 
-       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
-       sudo podman compose exec -T postgres psql -U nodus -d nodus -c \
-         "CREATE EXTENSION IF NOT EXISTS vector;"
+       # Restore AIO database (skip if reusing external Postgres)
        sudo podman compose exec -T postgres pg_restore -U nodus -d nodus \
          --no-owner --no-privileges < "$STAGE/nodus.dump"
 
@@ -309,7 +302,6 @@ flowchart LR
        cd /etc/nodus
        docker compose up -d
        docker compose ps
-       docker compose logs --tail=50 feed calc
        ```
      </TabItem>
      <TabItem label="Podman (Rootless)">
@@ -317,7 +309,6 @@ flowchart LR
        cd "$HOME/nodus"
        podman compose up -d
        podman compose ps
-       podman compose logs --tail=50 feed calc
        ```
      </TabItem>
      <TabItem label="Podman (Rootful)">
@@ -325,7 +316,6 @@ flowchart LR
        cd /etc/nodus
        sudo podman compose up -d
        sudo podman compose ps
-       sudo podman compose logs --tail=50 feed calc
        ```
      </TabItem>
    </Tabs>
@@ -337,7 +327,6 @@ flowchart LR
    - `GET https://<domain>/.well-known/webfinger?resource=acct:<admin>@<domain>` resolves your local actor cleanly.
    - An existing uploaded `/media/*` attachment loads `200` (not `404`).
    - Sign in as admin, publish a test post with an image upload, and confirm `/admin` no longer shows **"AIO Orchestrator"**.
-   - Check `feed` and `calc` logs above for zero `TOKEN_ENC_KEY` decryption errors.
 
 7. **Rollback safety net & final AIO cleanup**
 
@@ -350,8 +339,7 @@ flowchart LR
      <TabItem label="Docker">
        ```sh
        docker rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
-         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
-         nodus-aio-calc nodus-aio-postgres
+         nodus-aio-media nodus-aio-scan nodus-aio-prune nodus-aio-postgres
        docker network rm nodus-aio-net
        docker volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
          nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data
@@ -361,8 +349,7 @@ flowchart LR
      <TabItem label="Podman (Rootless)">
        ```sh
        podman rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
-         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
-         nodus-aio-calc nodus-aio-postgres
+         nodus-aio-media nodus-aio-scan nodus-aio-prune nodus-aio-postgres
        podman network rm nodus-aio-net
        podman volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
          nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data
@@ -372,8 +359,7 @@ flowchart LR
      <TabItem label="Podman (Rootful)">
        ```sh
        sudo podman rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
-         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
-         nodus-aio-calc nodus-aio-postgres
+         nodus-aio-media nodus-aio-scan nodus-aio-prune nodus-aio-postgres
        sudo podman network rm nodus-aio-net
        sudo podman volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
          nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data

@@ -86,4 +86,4 @@ Each peer loop (`run_peer_loop`) handles both Level 1 and Level 2 peers cleanly:
 5. **Streaming & batched writes:** Parses SSE (`sse.rs`) or WebSocket frames through `GapTracker`, monitors heartbeat drift (`HEARTBEAT_DRIFT_GRACE = 30s`), and flushes verified local writes in batches of **`MAX_WRITE_BATCH = 50`** or every **`WRITE_FLUSH_INTERVAL = 250ms`**.
 6. **Backoff:** On transient errors or `Retry-After` responses, sleeps with exponential backoff capped from `2s` (`BACKOFF_BASE_SECS`) to `60s` (`BACKOFF_CAP_SECS`).
 
-Next: [7.1 Developing nodus-feed](../service-feed/).
+Next: [Book 5: Frontend, APIs & SDK](../../frontend-sdk/) *(Archived reference: [7.1 Developing nodus-feed (Retired)](../service-feed/)).*

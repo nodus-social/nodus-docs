@@ -5,7 +5,7 @@ description: Prepare DNS records, firewall ports for HTTP/3 QUIC, PostgreSQL 15+
 
 import { Steps, Aside } from "@astrojs/starlight/components";
 
-Before starting any Nodus container or binary, prepare the external prerequisites: DNS pointing to your edge proxy, firewall ports open for HTTPS and HTTP/3, a PostgreSQL 15+ database with required extensions, and cryptographic keys for ActivityPub signatures and background sync token sealing.
+Before starting any Nodus container or binary, prepare the external prerequisites: DNS pointing to your edge proxy, firewall ports open for HTTPS and HTTP/3, a PostgreSQL 15+ database with required extensions, and the RSA federation key for ActivityPub signatures.
 
 ## 1. DNS Records & Firewall Ports
 
@@ -40,12 +40,10 @@ CREATE DATABASE nodus OWNER nodus ENCODING 'UTF8' TEMPLATE template0;
 \c nodus
 CREATE EXTENSION IF NOT EXISTS citext;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
--- Optional: enable when running nodus-calc recommendation embeddings
-CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
 - `citext` and `pg_trgm` support case-insensitive uniqueness and fast text search indexes.
-- `vector` (`pgvector`) is optional unless you run recommendation similarity queries in `nodus-calc`.
+- `vector` (`pgvector`) is **not required** for active deployments while `nodus-feed` and `nodus-calc` are retired pending the recommendation engine redesign.
 - Connection string format:
   ```text
   NODUS_DATABASE_URL=postgres://nodus:replace-with-strong-password@db.internal:5432/nodus
@@ -98,23 +96,11 @@ Override paths if installed outside `$PATH` using `NODUS_FFMPEG` and `NODUS_FFPR
 
    Reference this file via `NODUS_FEDERATION_KEY_PATH=/etc/nodus/keys/federation.pem` (preferred over embedding inline PEM in `NODUS_FEDERATION_KEY`). Keep uid `10001` ownership when mounting into Nodus containers.
 
-2. **Generate `TOKEN_ENC_KEY` (32-byte Base64)**
-
-   `nodus-feed` and `nodus-calc` read `TOKEN_ENC_KEY` (**no `NODUS_` prefix**) to seal stored instance tokens for background sync:
-
-   ```sh
-   openssl rand -base64 32
-   ```
-
-   <Aside type="caution" title="Never rotate TOKEN_ENC_KEY casually">
-     There is no automatic re-sealing job. Rotating `TOKEN_ENC_KEY` renders existing sealed tokens undecryptable. Generate it once per host, store it in your secret manager/env file, and back it up alongside Postgres.
-   </Aside>
-
-3. **Optional: Generate Web Push VAPID Keys (P-256)**
+2. **Optional: Generate Web Push VAPID Keys (P-256)**
 
    To enable browser Web Push (`GET /api/v1/push/subscription`), generate a matching base64url P-256 key pair and set both `NODUS_VAPID_PUBLIC_KEY` and `NODUS_VAPID_PRIVATE_KEY` (plus optional `NODUS_VAPID_SUBJECT`, defaulting to `mailto:admin@<NODUS_DOMAIN>`). Leaving both unset keeps the API running and returns `501` for push subscription writes; setting only one fails startup.
 
-4. **Check Clock Synchronization**
+3. **Check Clock Synchronization**
 
    HTTP Signatures reject `Date` headers skewed by more than an hour (and strict peers require even tighter windows). Confirm NTP (`chrony` or `systemd-timesyncd`) is active before federating:
 
@@ -122,5 +108,9 @@ Override paths if installed outside `$PATH` using `NODUS_FFMPEG` and `NODUS_FFPR
    timedatectl status | grep -E "synchronized|NTP"
    ```
 </Steps>
+
+<Aside type="note" title="Legacy TOKEN_ENC_KEY is no longer required">
+  Previous versions required a 32-byte Base64 `TOKEN_ENC_KEY` for `nodus-feed` and `nodus-calc`. Both services are temporarily retired pending the recommendation engine redesign, so new deployments do not need to generate or back up `TOKEN_ENC_KEY`.
+</Aside>
 
 **Next:** [2.1 Quick Start with Nodus AIO →](../aio-quickstart/)

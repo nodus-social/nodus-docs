@@ -72,12 +72,7 @@ nodus.example {
     reverse_proxy media:3003
   }
 
-  # 4. Recommendation / browse feed surface (optional split service).
-  handle /api/v1/sync/* {
-    reverse_proxy feed:3000
-  }
-
-  # 5. Core API, OAuth 2.1, auth callbacks, and ActivityPub federation surfaces.
+  # 4. Core API, OAuth 2.1, auth callbacks, and ActivityPub federation surfaces.
   @backend {
     path /api/* /oauth/* /auth/* /.well-known/* /actor /users/* /inbox /objects/* /statuses/* /nodeinfo/* /healthz /readyz
   }
@@ -88,7 +83,7 @@ nodus.example {
     }
   }
 
-  # 6. Content-negotiated ActivityPub reads on profile/status URLs.
+  # 5. Content-negotiated ActivityPub reads on profile/status URLs.
   @activitypub {
     header Accept *application/activity+json*
     header Accept *application/ld+json*
@@ -97,7 +92,7 @@ nodus.example {
     reverse_proxy api:3000
   }
 
-  # 7. Default fallback: Leptos SSR shell, hydrated pages, and /srv/nodus static assets.
+  # 6. Default fallback: Leptos SSR shell, hydrated pages, and /srv/nodus static assets.
   handle {
     reverse_proxy web:8080
   }

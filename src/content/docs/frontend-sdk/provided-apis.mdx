@@ -41,8 +41,8 @@ Rather than sniffing server version strings or hardcoding hostnames, clients rea
 }
 ```
 
-<Aside type="caution" title="The Caddy /api/v1/meta Trap">
-  Both `nodus-api` (75 names) and `nodus-feed` (3 names: `feed_accounts`, `events`, `sync_token`) answer `/api/v1/meta`. Reverse proxies must **never** route `/api/v1/meta` to `nodus-feed`, or every same-origin client will conclude the instance supports only three features. See [Multi-Role & Ingress](../../hosting/multi-role/).
+<Aside type="caution" title="Historical Caddy /api/v1/meta Trap">
+  The legacy (now retired) `nodus-feed` service answered `/api/v1/meta` with only 3 names (`feed_accounts`, `events`, `sync_token`), whereas `nodus-api` answers with all 75 names. Always ensure `/api/v1/meta` routes to `nodus-api` and remove any legacy `@feed` proxy matcher. See [Multi-Role & Ingress](../../hosting/multi-role/).
 </Aside>
 
 ### How Unknown Capabilities Behave

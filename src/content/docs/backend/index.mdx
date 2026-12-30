@@ -9,7 +9,7 @@ Nodus does not put every server responsibility into one monolithic crate tree. I
 
 - **`server-sdk/` (`nodus-server-sdk`, edition 2024):** Shared ActivityPub core, HTTP signature verification, federation primitives, service-to-service authentication, extensions, and `crates/sync-protocol` (Nodus Sync Protocol v1 DTOs, SHA-256 reconciliation math, gap tracking, and the embedded `protocol.json` schema).
 - **`nodus-backend/` (edition 2021):** The instance server itself — Axum REST/streaming API, built-in OAuth 2.1 and custom OIDC auth, the single-seam PostgreSQL store and migrations (`0001`–`0097`), backfill workers, media transcoding, retention pruning, `propagator`, `sync-provider`, `sync-listener`, and the `nodus` umbrella binary.
-- **`recommender/` (`nodus-recommender`, edition 2024):** The decoupled recommendation engine (`nodus-feeds` read path and `nodus-calculator` background graph/ranking worker) with its own schema and `pgvector` migrations.
+- **`recommender/` (`nodus-recommender`, edition 2024 — archived/retired):** The previous recommendation engine (`nodus-feeds` and `nodus-calculator`), temporarily retired from active builds and deployments pending the recommendation engine redesign.
 
 ## Workspace Dependency Map
 
@@ -22,7 +22,7 @@ flowchart TD
   STORE["nodus-backend: crates/store"]
   API["nodus-backend: crates/api & services"]
   NSP["sync-provider & sync-listener"]
-  REC["nodus-recommender (ed 2024)"]
+  REC["nodus-recommender (ed 2024, retired)"]
   DB["PostgreSQL (separate schemas)"]
 
   SDK --> PROTO
@@ -35,7 +35,7 @@ flowchart TD
 ```
 
 <Aside type="note" title="Independent Deployments">
-  `nodus-backend` and `nodus-recommender` are **independent deployments**. The instance server owns migrations `0001`–`0097`; the recommender owns its own tables and reads the instance's `follow` graph via a read-only database role (`SELECT` only). Running `nodus-backend` without the recommender still produces a complete federated Mastodon-compatible server.
+  `nodus-backend` and `nodus-recommender` are **independent deployments**, and `nodus-feed` / `nodus-calc` are currently **temporarily retired** pending the recommendation engine redesign. The instance server owns migrations `0001`–`0097` and runs as a complete federated Mastodon-compatible server on its own.
 </Aside>
 
 ## Core Architectural Principles
@@ -45,7 +45,7 @@ Four rules explain almost every structural choice in the backend:
 1. **One SQL seam (`crates/store`).** Only `nodus-server-store` opens a `PgPool`, owns SQLx migrations, and writes SQL queries naming tables. Handlers, federation code, and auth logic call typed store functions.
 2. **Postgres as the durable queue.** Both `nodus-backend` and `nodus-recommender` avoid mandatory message brokers such as Kafka or RabbitMQ. Transactional queues (`federation_delivery` and `job` with `FOR UPDATE SKIP LOCKED`) commit atomically with the domain mutation that created them.
 3. **Valkey/Redis is degradable acceleration.** Home timeline sorted sets, cross-replica invalidation pub/sub (`nodus:invalidate`), token verification caches, and distributed recompute locks live in Valkey/Redis when configured. If it is absent or down, durable reads fall back to SQL.
-4. **Library-plus-thin-binary roles.** Every role (`api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`) puts its real `run()` and `plan()` logic in a library crate so both standalone role containers and the `nodus` umbrella binary execute the exact same code path.
+4. **Library-plus-thin-binary roles.** Every active role (`api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`) puts its real `run()` and `plan()` logic in a library crate so both standalone role containers and the `nodus` umbrella binary execute the exact same code path. (`feed` and `calc` are temporarily retired pending redesign.)
 
 ## Repository Layout at a Glance
 
@@ -127,8 +127,8 @@ When a user creates a post, follows an account, or opens a timeline, the backend
   <Card title="Chapter 6 — Nodus Sync Protocol Services" icon="random">
     Implement [6.1 nodus-sync-provider](./service-sync-provider/), [6.2 nodus-sync-listener](./service-sync-listener/), and [6.3 Shared sync-protocol Crate & Contract Tests](./services/).
   </Card>
-  <Card title="Chapter 7 — Recommendation Services" icon="star">
-    Develop [7.1 nodus-feed](./service-feed/), [7.2 nodus-calc](./service-calc/), and [7.3 Ranking, Similarity & Diversity Algorithms](./recommender/) before continuing to [Book 5: Frontend, APIs & SDK](../frontend-sdk/).
+  <Card title="Chapter 7 — Recommendation Services (Retired)" icon="star">
+    Archived reference for [7.1 nodus-feed (Retired)](./service-feed/), [7.2 nodus-calc (Retired)](./service-calc/), and [7.3 Ranking, Similarity & Diversity Algorithms (Retired)](./recommender/). Continue to [Book 5: Frontend, APIs & SDK](../frontend-sdk/).
   </Card>
 </CardGrid>
 

@@ -1,13 +1,13 @@
 ---
 title: "2.2 Deployment Path 2: Multi-Role Containers"
-description: Full production Docker Compose and native Podman Quadlet deployment for all 10 Nodus backend roles, nodus-web SSR, PostgreSQL/pgvector, Valkey, and LibreTranslate.
+description: Full production Docker Compose and native Podman Quadlet deployment for all 8 active Nodus backend roles, nodus-web SSR, PostgreSQL, Valkey, and LibreTranslate.
 ---
 
 import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 
 For community and production deployments, run each Nodus role as its own container. Separating roles gives you independent restart policies, clean blast-radius isolation, per-service resource caps, and horizontal scaling for `api`, `media`, `web`, and `sync-provider` without duplicating singleton background workers.
 
-## The 10 Published Backend Role Images + Web SSR
+## The 8 Published Backend Role Images + Web SSR
 
 All backend images are `linux/amd64` Debian bookworm images published to `ghcr.io/nodus-social/nodus-backend-<role>`, running as UID `10001` (`nodus`) with `tini` as PID 1. Only `api` and `media` install `ffmpeg`/`ffprobe`.
 
@@ -15,15 +15,17 @@ All backend images are `linux/amd64` Debian bookworm images published to `ghcr.i
 | --- | --- | --- | --- |
 | `api` | `nodus-backend-api` | `0.0.0.0:3000` | Mastodon/Misskey/Nodus APIs, OAuth/OIDC, ActivityPub inbox/outbox, live streams, backfill |
 | `media` | `nodus-backend-media` | `0.0.0.0:3003` | Serves media blobs & runs `ffmpeg`/`ffprobe` variant transcoding |
-| `feed` | `nodus-backend-feed` | `0.0.0.0:3000` | Recommendation, browse, and sync token surface |
 | `scan` | `nodus-backend-scan` | Control gRPC | Media/content scanner sweep worker |
 | `prune` | `nodus-backend-prune` | Control gRPC | Hourly retention: orphaned media, tombstones, link previews, remote status TTL, `sync_event` compaction |
-| `calc` | `nodus-backend-calc` | Control gRPC | Recommender crawling, similarity, and ranking loop |
 | `docs` | `nodus-backend-docs` | HTTP `:3006`, gRPC `:3007` | Push-based OpenAPI aggregator and Swagger UI |
 | `propagator` | `nodus-backend-propagator` | HTTP `:3008`, gRPC `:3009` | Internal micro-batched SSE/gRPC event propagator |
 | `sync-provider` | `nodus-backend-sync-provider` | `0.0.0.0:3010` | Nodus Sync Protocol v1 (`nodus.sync.v1`) HTTP/SSE/WS provider |
 | `sync-listener` | `nodus-backend-sync-listener` | Control gRPC | Nodus Sync Protocol v1 subscriber worker with lease renewal, gap recovery & reconciliation |
 | `web` | `nodus-web` | `127.0.0.1:8080` (`0.0.0.0:8080` in container) | Leptos SSR server (`nodus-web-server`) + WASM/static bundle (`/srv/nodus`) |
+
+<Aside type="note" title="Legacy recommender roles temporarily retired">
+  `nodus-feed` and `nodus-calc` are temporarily retired from active builds and deployments pending the recommendation engine redesign. See [5.6.1 nodus-feed & nodus-calc (Retired)](../service-recommender/) for archived reference notes.
+</Aside>
 
 ## Network & Storage Topology
 
@@ -33,12 +35,12 @@ flowchart TD
   Edge -->|"/media/*"| Media["media (replicas: 2)"]
   Edge -->|"/.well-known/nodus-sync, /federation/sync/v1/*"| SyncP["sync-provider :3010"]
   Edge -->|"HTML / SSR / static"| Web["web (nodus-web-server)"]
-  Api --> Pg["PostgreSQL 15+ (pgvector)"]
+  Api --> Pg["PostgreSQL 15+"]
   SyncP --> Pg
-  Workers["scan / prune / calc / sync-listener"] --> Pg
+  Workers["scan / prune / sync-listener"] --> Pg
 ```
 
-## Full Annotated `compose.yml` (All 10 Roles + Web + Optional Services)
+## Full Annotated `compose.yml` (All 8 Active Roles + Web + Optional Services)
 
 Save shared secrets in `/etc/nodus/nodus.env` (`chmod 0600`). This layout splits traffic into two networks: `edge` (Caddy to HTTP listeners) and `internal` (database, Valkey, LibreTranslate, gRPC, and workers with no direct internet egress unless required by workers).
 
@@ -88,7 +90,7 @@ services:
       - edge
 
   postgres:
-    image: pgvector/pgvector:pg15
+    image: postgres:15-bookworm
     restart: unless-stopped
     environment:
       POSTGRES_USER: nodus
@@ -164,16 +166,6 @@ services:
     deploy:
       replicas: 2
 
-  feed:
-    <<: *backend-common
-    image: ghcr.io/nodus-social/nodus-backend-feed:main
-    environment:
-      NODUS_BIND: "0.0.0.0:3000"
-      # TOKEN_ENC_KEY comes from nodus.env (no NODUS_ prefix)
-    networks:
-      - edge
-      - internal
-
   scan:
     <<: *backend-common
     image: ghcr.io/nodus-social/nodus-backend-scan:main
@@ -187,14 +179,6 @@ services:
       NODUS_TELEMETRY_BIND: "0.0.0.0:3102"
       NODUS_REMOTE_STATUS_RETENTION_DAYS: "14"
       NODUS_SYNC_EVENT_RETENTION_SECS: "604800"
-
-  calc:
-    <<: *backend-common
-    image: ghcr.io/nodus-social/nodus-backend-calc:main
-    environment:
-      NODUS_TELEMETRY_BIND: "0.0.0.0:3103"
-      REDIS_URL: "redis://valkey:6379"
-      # Shared RedisBudget is essential when running >1 calc replica
 
   docs:
     <<: *backend-common
@@ -400,8 +384,8 @@ Generate and start the Quadlet units:
 
 Because every role reads PostgreSQL over TCP and speaks standard HTTP/gRPC, splitting roles across hosts requires only pointing `NODUS_DATABASE_URL`, `NODUS_VALKEY_URL`, `NODUS_HYDRATE_URL`, and gRPC URLs at private LAN addresses (or WireGuard):
 
-- **Host A (Database):** PostgreSQL 15+ (`pgvector`), Valkey, and daily `pg_dump` backups.
-- **Host B (Backend fleet):** `api`, `media`, `feed`, `scan`, `prune`, `calc`, `docs`, `propagator`, `sync-provider`, `sync-listener`.
+- **Host A (Database):** PostgreSQL 15+, Valkey, and daily `pg_dump` backups.
+- **Host B (Backend fleet):** `api`, `media`, `scan`, `prune`, `docs`, `propagator`, `sync-provider`, `sync-listener`.
 - **Host C (Edge / SSR):** Caddy (TLS + HTTP/3) + `nodus-web-server` (either container or systemd binary).
 - **Optional Host D (CPU offload):** `nodus-media` with dedicated cores/NVMe and LibreTranslate.
 

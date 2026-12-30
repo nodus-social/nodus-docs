@@ -60,9 +60,9 @@ flowchart TD
      </TabItem>
    </Tabs>
 
-2. **Create the three master-mounted named volumes**
+2. **Create or auto-bootstrap the master-mounted named volumes**
 
-   Creating them explicitly makes the ownership model clear before starting the master container:
+   By default (`auto_create_volumes: true`), `nodus-aio-master` automatically checks for missing named volumes on boot using the container engine socket, creates them, and performs a self-replace attaching them before starting the wizard. Creating the three master-mounted volumes explicitly is optional, and recommended when you want to pin custom volume names or pre-provision labels:
 
    <Tabs syncKey="container-runtime">
      <TabItem label="Docker">
@@ -191,8 +191,49 @@ flowchart TD
    - **Image tag** — `latest` or a pinned release tag such as `v0.1.0`.
    - **First administrator** — email, username, and password. These bootstrap env vars are passed **only** to `nodus-api` on first boot (so sibling roles never race the unique index). Leaving the password blank on a later save keeps the stored one.
 
-   Click **Save & start stack**. The master writes the Caddyfile, pulls sibling images, waits for `postgres` to report healthy, and brings up every role.
+   Click **Save & start stack**. The master validates deployment completeness, probes any unmanaged external services, writes the Caddyfile (when `caddy` is managed), pulls images for managed roles, waits for `postgres` to report healthy (when managed), and brings up every managed role.
 </Steps>
+
+## Master Container & Volumes (Self-Management)
+
+Inside the unlocked wizard — and inside `nodus-web` at `/admin/aio` — the **Master Container & Volumes** card lets operators manage the master container itself without SSHing in to delete and recreate it manually:
+
+- **`auto_create_volumes` (default `true`):** Automatically creates missing Docker/Podman named volumes (`state`, `sockets`, `caddy`, `data`, `postgres`, `caddy_data`) on boot and for managed roles before starting the stack.
+- **`allow_master_self_update` (default `true`):** Enables **Restart Master** and **Update Master Image** via an ephemeral `nodus-aio-updater` helper container (`AutoRemove: true`, `Entrypoint: []`, `Cmd: ["nodus-aio", "--self-replace"]`) that pulls the target `master_image:master_image_tag` **before** stopping the running master and preserves host socket bind paths (including rootless Podman).
+- **Custom volume names:** Override `state_volume`, `sockets_volume`, `caddy_volume`, `data_volume`, `postgres_volume`, and `caddy_data_volume`. Each volume name is validated against Docker/Podman naming rules (`1..=128` chars, starting with ASCII alphanumeric, then `[A-Za-z0-9_.-]`).
+
+## Managed vs. Unmanaged Services & Preflight Verification
+
+Every stack role (`postgres`, `api`, `media`, `feed`, `scan`, `prune`, `calc`, `web`, `caddy`) defaults to **Managed by AIO**. Any role can be switched to **External / Unmanaged** in the **Services (Managed vs. Unmanaged)** card (persisted in `config.json` with full backwards compatibility for older configs).
+
+- **External PostgreSQL:** Switch `postgres` to **External / Unmanaged** and supply `host` (hostname, IPv4, or IPv6), `port` (default `5432`), `database`, `username`, `password` (write-only; leaving it blank preserves the stored password), and `ssl_mode` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`). AIO omits creating `nodus-aio-postgres` and `postgres_volume`, and wires every managed backend container's `NODUS_DATABASE_URL` directly to the external server.
+- **External HTTP-routed roles (`api`, `media`, `feed`, `web`):** Supply a required `external_url` (`host:port`, `[ipv6]:port`, `http://...`, or `https://...`). Caddy routes to the external upstream instead of `/var/run/app/*.sock` via templated `{{API_UPSTREAM}}`, `{{MEDIA_UPSTREAM}}`, `{{FEED_UPSTREAM}}`, and `{{WEB_UPSTREAM}}` placeholders. When `api` is unmanaged and `web` is managed, AIO automatically configures `NODUS_HYDRATE_URL` on `nodus-web`.
+- **Optional external auxiliary roles (`scan`, `prune`, `calc`, `caddy`):** May leave `external_url` blank (preflight emits a non-blocking warning) or supply a telemetry/ingress address for reachability verification. Only managed roles (and unmanaged roles with an explicit `external_url`) are included in `NODUS_TELEMETRY`.
+
+<Aside type="note" title="Deployment Completeness Gate & Live Type/Status Preflight">
+  Before `POST /api/stack/start` or `POST /api/stack/update` stops or removes **any** running container, AIO runs a static completeness check plus concurrent live probes (5 s timeout each) against every configured external service:
+
+  - **Completeness:** Rejects deploying with all 9 roles unmanaged, missing external Postgres fields, invalid `ssl_mode`, missing `external_url` on unmanaged `api`/`media`/`feed`/`web`, or characters disallowed in Caddyfiles/URLs.
+  - **`postgres` probe:** Speaks the PostgreSQL v3.0 wire protocol (`SSLRequest` + `StartupMessage`), guards against non-Postgres banner protocols (e.g. SSH starting with `S`), enforces TLS support when `ssl_mode` requires it, and surfaces SQLSTATE rejections (`3D000`, `28P01`, `57P03`).
+  - **`api` probe:** Verifies `GET /readyz` (`200`), `GET /api/v1/meta` (`api: "1"` + `contract`), and `GET /api/v1/instance` (`200` JSON object) — detecting mispointed `nodus-feed` / `nodus-media` / `nodus-web` endpoints.
+  - **`media` probe:** Verifies `GET /media/openapi.json` (`openapi` + media paths), falling back to `GET /media/default-avatar.png` (`image/png`) for older builds.
+  - **`feed` probe:** Verifies `GET /readyz` (`status: "ok"`, `database: true`), `GET /api/v1/meta` (`feed_accounts` + `sync_token`), and confirms `/api/v1/instance` does **not** return `200` JSON.
+  - **`web` probe:** Verifies `GET /healthz` (`status: "ok"`) and `GET /sw.js` (`javascript` content-type).
+  - **`scan` / `prune` / `calc` / `caddy`:** TCP or HTTP reachability when `external_url` is set; warning otherwise.
+
+  Click **Check deployment & external services** (`POST /api/preflight`) in the wizard or `/admin/aio` to test draft changes before saving or starting.
+</Aside>
+
+## Managing AIO from Inside `nodus-web` (`/admin/aio`)
+
+When `nodus-aio-master` starts a managed `nodus-web` container, it exposes its HTTP API on a private Unix socket (`/var/run/app/aio.sock`) in addition to loopback `:8080`, and passes `NODUS_AIO_URL=unix:/var/run/app/aio.sock` to `nodus-web`. Administrators can then operate the stack, read role logs, manage Master Container & Volumes, switch roles between Managed and Unmanaged, and run live preflight checks from **`/admin/aio`** inside Nodus Web.
+
+Every `/api/admin/aio/*` request enforces a **double security gate** (`INV-HOST-01`):
+
+1. A valid `nodus-web` session verified as an instance administrator via `verify_credentials`.
+2. An independent `nodus_aio_session` passphrase cookie scoped strictly to `Path=/api/admin/aio; HttpOnly; SameSite=Strict`.
+
+See [5.2.3 nodus-web](../service-web/#aio-management-bridge-adminaio) for the standalone `NODUS_AIO_URL` configuration and Caddy routing rule.
 
 ## Internal Unix Socket Bridge & Managed Volumes
 
@@ -263,10 +304,12 @@ The wizard UI talks to a local JSON API on port `8080`. All endpoints except `/a
 | --- | --- |
 | `GET /api/health` | Liveness and master version |
 | `POST /api/unlock` / `POST /api/lock` | Exchange passphrase for session cookie / clear session |
-| `GET /api/status` | Stack state, redacted config, `stack_revision`, and `outdated_stack` |
-| `POST /api/config` | Validate and save configuration |
-| `POST /api/stack/start` / `POST /api/stack/stop` | Recreate & start stack / stop all managed containers in reverse order |
-| `POST /api/stack/update` | Pull configured image tags and restart if running or outdated |
+| `GET /api/status` | Stack state, redacted config, per-role `services` mode/target, `master` info, `stack_revision`, and `outdated_stack` |
+| `POST /api/config` | Validate and save configuration (including `services` and `external_postgres`) |
+| `POST /api/preflight` | Run completeness checks and live remote-service type/status probes (accepts draft `ConfigUpdate` JSON or `{}`) |
+| `POST /api/stack/start` / `POST /api/stack/stop` | Preflight + recreate & start managed roles / stop all managed containers in reverse order |
+| `POST /api/stack/update` | Preflight + pull managed role images and restart if running or outdated |
+| `POST /api/master/restart` / `POST /api/master/update` | Trigger `nodus-aio-updater` self-replace (with or without pulling `master_image:master_image_tag`) |
 | `GET /api/logs/{role}?tail=200` | Read stdout + stderr logs for a managed role |
 
 - **Upgrading sibling roles:** Click **Pull updates & restart** in the wizard (or `POST /api/stack/update`). If `nodus-aio-master` sees any managed container with an older `nodus.aio.revision` label, `GET /api/status` sets `outdated_stack: true` and the update replaces it with the current per-role layout.
@@ -280,7 +323,7 @@ Move from Nodus AIO to [2.2 Multi-Role Production Topology](../multi-role/) when
 - You need **more than 1 replica** of `api`, `media`, `web`, or `sync-provider`.
 - Software `ffmpeg` transcoding spikes API latency and you want to move `nodus-media` to its own host or CPU cgroup.
 - You want **Git-managed Compose or Quadlet files** instead of a wizard state volume, or you need to deploy `sync-provider`, `sync-listener`, `docs`, and `propagator` on separate subnets.
-- You want to add **Valkey** or **external managed PostgreSQL** with custom backup tooling and PITR.
+- You want **Valkey** or multi-host PITR/HA PostgreSQL clusters beyond a single external Postgres endpoint.
 
 To migrate without losing data: stop AIO (`POST /api/stack/stop`), export `nodus-aio-postgres` via `pg_dump -Fc`, copy `nodus-aio-data` to your new media volume, carry over `TOKEN_ENC_KEY` and `federation.pem` from `nodus-aio-state`, and boot Path 2 against the restored database.
 

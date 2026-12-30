@@ -72,7 +72,22 @@ For bare-metal/LXC atomic extraction & swaps into `/usr/local/bin/nodus-server` 
 | **RAM** | `64–192 MiB` | `256–512 MiB` |
 | **Disk** | `~200 MiB` (`/usr/local/bin/nodus-server` + `/srv/nodus`) | Same (plus timestamped `.bak` binary) |
 
-Key variables: `NODUS_LISTEN` (`127.0.0.1:8080`), `NODUS_ASSET_DIR` (`/srv/nodus`), `NODUS_SESSIONS`, `NODUS_INSTANCE_HOST`, `NODUS_BASE_URL`, `NODUS_HYDRATE_URL`, `NODUS_HYDRATE_TOKEN`, `NODUS_TRY_HYDRATE` (`1`), `NODUS_TRANSLATE_URL`, `NODUS_TRANSLATE_API_KEY`.
+Key variables: `NODUS_LISTEN` (`127.0.0.1:8080`), `NODUS_ASSET_DIR` (`/srv/nodus`), `NODUS_SESSIONS`, `NODUS_INSTANCE_HOST`, `NODUS_BASE_URL`, `NODUS_HYDRATE_URL`, `NODUS_HYDRATE_TOKEN`, `NODUS_TRY_HYDRATE` (`1`), `NODUS_TRANSLATE_URL`, `NODUS_TRANSLATE_API_KEY`, `NODUS_AIO_URL` (optional).
+
+## AIO Management Bridge (`/admin/aio`)
+
+When `NODUS_AIO_URL` is configured (for example `unix:/var/run/app/aio.sock` under [Nodus AIO](../aio-quickstart/) or an internal `http://` address), `nodus-web-server` exposes the `/api/admin/aio/*` reverse-proxy bridge and `nodus-web-client` unlocks the **AIO Orchestrator** panel at `/admin/aio`:
+
+- **Disabled by default:** When `NODUS_AIO_URL` is unset or empty, `GET /api/admin/aio/status` returns `200 { "enabled": false }` and every other `/api/admin/aio/*` endpoint returns `404`.
+- **Double authentication (`INV-HOST-01`):** Every enabled request checks a valid `nodus-web` session cookie, confirms administrator privileges via `verify_credentials` against `NODUS_HYDRATE_URL` (returning `401` if unauthenticated or `403` if non-admin), and forwards **only** the independent `nodus_aio_session` passphrase cookie (rewritten to `HttpOnly; SameSite=Strict; Path=/api/admin/aio`).
+- **Proxied endpoints:** `/status`, `/unlock`, `/lock`, `/config`, `/preflight`, `/stack/{start|stop|update}`, `/master/{restart|update}`, and `/logs/{role}`.
+- **Caddy ordering requirement:** Route `/api/admin/aio/*` to `nodus-web-server` **ahead** of the `/api/*` catch-all routed to `nodus-api`:
+
+```caddy
+handle /api/admin/aio/* {
+    reverse_proxy unix//var/run/app/shell.sock
+}
+```
 
 ## 5. Failure Blast Radius & Recovery
 

@@ -93,7 +93,11 @@ export default defineConfig({
                     slug: "hosting/multi-role",
                   },
                   {
-                    label: "2.3 Deployment Path 3: Umbrella Binary & Systemd",
+                    label: "2.3 Migrating from Nodus AIO to Multi-Role Containers",
+                    slug: "hosting/migrating-aio-to-multi-role",
+                  },
+                  {
+                    label: "2.4 Fallback Path: Umbrella Binary & Systemd",
                     slug: "hosting/umbrella-and-systemd",
                   },
                 ],

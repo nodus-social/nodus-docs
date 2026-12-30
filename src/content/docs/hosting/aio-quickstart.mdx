@@ -308,6 +308,6 @@ Move from Nodus AIO to [2.2 Multi-Role Production Topology](../multi-role/) when
 - You want **Git-managed Compose or Quadlet files** instead of a wizard state volume, or you need to deploy `sync-provider`, `sync-listener`, `docs`, and `propagator` on separate subnets.
 - You want **Valkey** or multi-host PITR/HA PostgreSQL clusters beyond a single external Postgres endpoint.
 
-To migrate without losing data: stop AIO (`POST /api/stack/stop`), export `nodus-aio-postgres` via `pg_dump -Fc`, copy `nodus-aio-data` to your new media volume, carry over `TOKEN_ENC_KEY` and `federation.pem` from `nodus-aio-state`, and boot Path 2 against the restored database.
+To migrate without losing data — preserving PostgreSQL, uploaded media, `TOKEN_ENC_KEY`, and config (per-account ActivityPub keys live inside Postgres and migrate automatically with `pg_dump`) — follow [2.3 Migrating from Nodus AIO to Multi-Role Containers](../migrating-aio-to-multi-role/).
 
 **Next:** [2.2 Deployment Path 2: Multi-Role Containers →](../multi-role/)

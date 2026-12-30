@@ -7,15 +7,15 @@ import { Card, CardGrid, Aside } from "@astrojs/starlight/components";
 
 Nodus ships the exact same Rust binaries and PostgreSQL schema across every deployment shape. Whether you are running a personal instance on a single VPS or operating a multi-replica community behind Caddy and Valkey, you are choosing **how the roles are packaged, isolated, and supervised**, not a different implementation or database format.
 
-This chapter helps you pick a topology that fits your team, hardware, runtime preference (Docker, rootless Podman, rootful Podman, or native Linux), and failure-isolation needs before you provision DNS, TLS, and PostgreSQL.
+This chapter helps you pick a topology that fits your team, hardware, runtime preference (**Docker**, **Podman (Rootless)**, or **Podman (Rootful)** — with native systemd available as a fallback option), and failure-isolation needs before you provision DNS, TLS, and PostgreSQL. **Containers are Nodus's primary deployment model.**
 
 <Aside type="tip" title="Runtime tabs stay synced site-wide">
   Every container command in Book 2 provides **Docker**, **Podman (Rootless)**, and **Podman (Rootful)** tabs synced via `syncKey="container-runtime"`. Pick your preferred runtime once and every command snippet updates automatically across pages.
 </Aside>
 
-## Compare the Three Deployment Shapes
+## Compare the Deployment Paths
 
-| Criterion | Path 1: Nodus AIO | Path 2: Multi-Role Compose / Quadlet | Path 3: Umbrella Binary + Systemd |
+| Criterion | Path 1: Nodus AIO (Primary) | Path 2: Multi-Role Containers (Primary) | Fallback: Umbrella Binary + Systemd |
 | --- | --- | --- | --- |
 | **Target operator** | Solo self-hoster | Teams, community & large instances | Bare-metal, VM & LXC operators |
 | **Orchestration** | `ghcr.io/nodus-social/nodus-aio` master container over Docker/Podman socket | `compose.yml` (Docker / `podman compose`) or native Podman systemd Quadlets | `/usr/local/bin/nodus <role>` (or per-role binaries) under `systemd` |
@@ -27,12 +27,13 @@ This chapter helps you pick a topology that fits your team, hardware, runtime pr
 
 ```mermaid
 flowchart TD
-  Start["New Nodus Instance"] --> Q1{"Single host and minimal ops?"}
-  Q1 -->|Yes| Q2{"Want a web setup wizard?"}
-  Q1 -->|No| Compose["Path 2: Compose / Quadlet"]
-  Q2 -->|Yes| AIO["Path 1: Nodus AIO"]
-  Q2 -->|No| Systemd["Path 3: Umbrella + Systemd"]
-  AIO --> Prod["Same Postgres Schema (0001-0097)"]
+  Start["New Nodus Instance"] --> Q0{"Container engine available?"}
+  Q0 -->|Yes| Q1{"Single host & wizard install?"}
+  Q0 -->|No| Systemd["Fallback: Umbrella + Systemd"]
+  Q1 -->|Yes| AIO["Path 1: Nodus AIO"]
+  Q1 -->|No| Compose["Path 2: Multi-Role Containers"]
+  AIO -->|"Graduate later"| Compose
+  AIO --> Prod["Same Postgres Schema"]
   Compose --> Prod
   Systemd --> Prod
 ```
@@ -43,9 +44,9 @@ flowchart TD
 
 ## Decision Criteria: Which Path Fits You?
 
-- **Choose Path 1 (Nodus AIO)** when you want one single VPS running end-to-end in under 10 minutes with a browser-based wizard, automated Caddy TLS, and Unix-socket internal routing — and you expect under ~25 active local users on one host.
-- **Choose Path 2 (Multi-Role Compose or Podman Quadlet)** when you want declarative Infrastructure-as-Code, independent scaling of `api`/`media`/`web`/`sync-provider`, separate `edge` vs `internal` networks, rootless Podman Quadlets on Fedora/RHEL/Debian, or multi-host distribution.
-- **Choose Path 3 (Umbrella Binary + Systemd)** when you run Proxmox LXC containers, bare-metal Linux servers, or minimal VMs without a container daemon on the hot path, and want strict systemd hardening and low memory overhead per unit.
+- **Choose Path 1 (Nodus AIO — Primary)** when you want one single VPS running end-to-end in under 10 minutes with a browser-based wizard, automated Caddy TLS, and Unix-socket internal routing — and you expect under ~25 active local users on one host. When you outgrow it, follow [2.3 Migrating from Nodus AIO to Multi-Role Containers](./migrating-aio-to-multi-role/).
+- **Choose Path 2 (Multi-Role Containers — Primary)** when you want declarative Compose or Podman Quadlets, independent scaling of `api`/`media`/`web`/`sync-provider`, separate `edge` vs `internal` networks, rootless Podman Quadlets on Fedora/RHEL/Debian, or multi-host distribution.
+- **Choose Fallback Path (Umbrella Binary + Systemd)** only when a container engine is unavailable or unwanted — for example bare-metal Linux servers, minimal VMs, or unprivileged Proxmox LXC edge nodes where you want direct `systemd` supervision.
 
 ## Resource Sizing Guidelines
 
@@ -78,7 +79,8 @@ The table below reflects practical baselines for Nodus's Rust backend, Leptos SS
   <Card title="Part 2 — Installation" icon="rocket">
     - [2.1 Quick Start with Nodus AIO](./aio-quickstart/) — Wizard-driven Docker & Podman install.
     - [2.2 Multi-Role Production Topology](./multi-role/) — All 10 backend images + `nodus-web` with Compose & Quadlets.
-    - [2.3 Umbrella Binary & Systemd](./umbrella-and-systemd/) — `nodus <role>` CLI, unit files, and SSR extraction.
+    - [2.3 Migrating from Nodus AIO to Multi-Role Containers](./migrating-aio-to-multi-role/) — Zero-data-loss graduation runbook.
+    - [2.4 Fallback: Umbrella Binary & Systemd](./umbrella-and-systemd/) — Non-container fallback with `nodus <role>` CLI and systemd units.
   </Card>
   <Card title="Part 3 — Edge & Configuration" icon="document">
     - [3.1 Reverse Proxy, HTTP/3 & Streaming](./ingress-and-http3/) — Caddy QUIC, SSE flush rules, and SSR fallback.

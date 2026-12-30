@@ -1,11 +1,15 @@
 ---
-title: "2.3 Deployment Path 3: Umbrella Binary & Systemd"
-description: Native bare-metal and LXC deployment using the nodus umbrella binary, systemd unit hardening, Unix sockets vs loopback TCP, and Docker/Podman extraction of nodus-web.
+title: "2.4 Fallback Path: Umbrella Binary & Systemd"
+description: Fallback bare-metal and LXC deployment path using the nodus umbrella binary, systemd unit hardening, Unix sockets vs loopback TCP, and Docker/Podman extraction of nodus-web.
 ---
 
 import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 
 Operators running bare-metal Linux servers, VMs, or Proxmox LXC containers without a container daemon on the hot path can supervise Nodus directly under `systemd` using either the **umbrella binary** (`/usr/local/bin/nodus <role>`) or the individual per-role binaries (`/usr/local/bin/nodus-api`, `nodus-media`, etc.). Both invoke the exact same Rust `run()` entrypoints.
+
+<Aside type="note" title="Fallback deployment path — containers are primary">
+  Nodus's primary deployment model is **containers** ([2.1 Nodus AIO](../aio-quickstart/) and [2.2 Multi-Role Containers](../multi-role/) on Docker, rootless Podman, or rootful Podman). Use this systemd + umbrella binary path as a **fallback option** when running a container engine is unavailable or unwanted — such as bare-metal hosts, minimal VMs, or unprivileged Proxmox LXC edge nodes.
+</Aside>
 
 ## The `nodus` Umbrella CLI
 

@@ -1,0 +1,386 @@
+---
+title: "2.3 Migrating from Nodus AIO to Multi-Role Containers"
+description: Zero-data-loss runbook for graduating a Nodus AIO stack to Multi-Role Docker Compose or Podman (Rootless/Rootful) Compose and Quadlets, including volume/secret mapping, PostgreSQL pgvector migration, verification, rollback, and cleanup.
+---
+
+import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
+
+Because [Nodus AIO](../aio-quickstart/) and [Multi-Role Containers](../multi-role/) run the **exact same published role images and PostgreSQL schema**, graduating from AIO to Multi-Role does not require converting data formats or re-importing federation history. You freeze writers, export PostgreSQL and media, bring up the declarative Multi-Role stack, verify traffic, and keep your original AIO volumes untouched as a rollback safety net before cleaning them up.
+
+```mermaid
+flowchart LR
+  AIO["AIO Stack (nodus-aio-*)"] --> Freeze["Freeze Writers & Export"]
+  Freeze --> Restore["Restore into Multi-Role"]
+  Restore --> Verify["Verify & Keep Rollback Net"]
+  Verify --> Prune["Prune AIO Volumes"]
+```
+
+## Two Graduation Strategies
+
+- **In-Place Cutover (Single Host, ~5–15 min downtime):** Stop AIO writer containers on the same host, take a consistent `pg_dump` and media archive, launch Multi-Role Compose or Quadlets against the restored volumes, and leave the original `nodus-aio-*` volumes intact for 24–72 hours so rollback takes seconds.
+- **Staged Offload via AIO Unmanaged Services (Optional):** Before cutover day, switch `postgres` (and optionally `media` or `web`) to **External / Unmanaged** in AIO's wizard or `/admin/aio` panel using AIO's live preflight probes. Once PostgreSQL already lives on your dedicated target server, you can skip the `pg_dump` / `pg_restore` steps below and cut over only the stateless application containers.
+
+## Exact AIO-to-Multi-Role Data & Secret Map
+
+| AIO Volume / File | Contains | Multi-Role Destination | Action |
+| --- | --- | --- | --- |
+| `nodus-aio-state` (`/var/lib/nodus-aio/config.json`) | `domain`, `base_url`, `title`, `description`, `contact_email`, `auth_secure_cookies`, `tls_mode` | `/etc/nodus/nodus.env` (or `$HOME/nodus/nodus.env`) | Copy exact values into `NODUS_*` variables |
+| `nodus-aio-state` (`/var/lib/nodus-aio/token-enc-key`) | Base64 32-byte key sealing `feed`/`calc` sync tokens | `TOKEN_ENC_KEY` in `nodus.env` (**no `NODUS_` prefix**) | Copy verbatim so sealed sync tokens remain readable |
+| `nodus-aio-state` (`/var/lib/nodus-aio/db-password`) | Generated password for the `nodus` Postgres role | `POSTGRES_PASSWORD` & `NODUS_DATABASE_URL` | Reuse or rotate cleanly for the new Postgres container |
+| `nodus-aio-state` (`/var/lib/nodus-aio/passphrase`) | AIO wizard unlock passphrase | None | Discard after cleanup |
+| `nodus-aio-postgres` (`postgres:15-bookworm`) | Full Nodus database cluster (including per-account AP keys) | `pg-data` volume (`pgvector/pgvector:pg15`) | Logical `pg_dump -Fc` → `pg_restore` (skip if already external) |
+| `nodus-aio-data` (`/var/lib/nodus/media` & `variants/`) | Uploaded originals, federated media & transcoded variants | `media-data` volume (`/var/lib/nodus/media`) | Archive and extract preserving UID `10001:10001` |
+| `nodus-aio-data` (`/var/lib/nodus/sessions.json`) | Active `nodus-web` login sessions | Optional `sessions.json` mount for `web` | Optional — copy to keep browser users signed in |
+| `nodus-aio-caddy-data` (`/var/lib/nodus/caddy`) | ACME TLS certificates & Caddy state | Multi-Role `caddy-data` volume (`/data`) | Optional — copy to avoid Let's Encrypt rate limits |
+| `nodus-aio-sockets` (`/var/run/app`) | AIO Unix domain sockets | None | Discard (Multi-Role uses Docker/Podman networks) |
+| `nodus-aio-caddy` (`/etc/caddy`) | Generated Unix-socket Caddyfile | Replace with declarative `/etc/nodus/Caddyfile` | Discard |
+
+<Aside type="note" title="ActivityPub & Federation Keys">
+  Per-account ActivityPub RSA private keys (`account.private_key_pem`) live **inside PostgreSQL** and migrate automatically with `pg_dump`. Multi-Role deployments that add `nodus-sync-listener` or instance-level signing generate a dedicated `/etc/nodus/keys/federation.pem` (`0600`, UID `10001`). Always keep `NODUS_DOMAIN` and `NODUS_BASE_URL` **byte-for-byte identical** so existing actor URIs, followers, and HTTP Signatures stay valid.
+</Aside>
+
+## Step-by-Step Cutover Runbook
+
+<Steps>
+1. **Inspect AIO state & check disk headroom**
+
+   Ensure you have enough free disk space for one `pg_dump` file plus a temporary tar copy of `nodus-aio-data`, and inspect the stored AIO config and `token-enc-key` without modifying any running container:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       df -h / /var
+       STAGE=/var/tmp/nodus-aio-migrate
+       mkdir -p "$STAGE" && chmod 0700 "$STAGE"
+
+       docker run --rm -v nodus-aio-state:/state:ro alpine sh -c \
+         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       df -h / "$HOME"
+       STAGE="$HOME/nodus-aio-migrate"
+       mkdir -p "$STAGE" && chmod 0700 "$STAGE"
+
+       podman run --rm -v nodus-aio-state:/state:ro,Z alpine sh -c \
+         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       df -h / /var
+       STAGE=/var/tmp/nodus-aio-migrate
+       sudo mkdir -p "$STAGE" && sudo chmod 0700 "$STAGE"
+
+       sudo podman run --rm -v nodus-aio-state:/state:ro,Z alpine sh -c \
+         'cat /state/config.json; echo "--- TOKEN_ENC_KEY ---"; cat /state/token-enc-key; echo; echo "--- DB_PASSWORD ---"; cat /state/db-password; echo'
+       ```
+     </TabItem>
+   </Tabs>
+
+2. **Freeze writers & take a consistent PostgreSQL dump**
+
+   Stop the AIO ingress and writer containers first while leaving `nodus-aio-postgres` running so no posts, uploads, or background jobs mutate the database during the dump. (If you already moved Postgres to an unmanaged external server, skip the `pg_dump` line.) Then stop `nodus-aio-postgres` and `nodus-aio-master` to release ports `80`/`443`/`8080` **without deleting any AIO volumes**:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       # Freeze all writers and ingress (keep postgres running for dump)
+       docker stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
+         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+
+       # Take consistent custom-format Postgres dump (skip if using external Postgres)
+       docker exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+         > "$STAGE/nodus.dump"
+
+       # Stop postgres and master to free ports 80/443/8080 (volumes stay untouched)
+       docker stop nodus-aio-postgres nodus-aio-master
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       # Freeze all writers and ingress (keep postgres running for dump)
+       podman stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
+         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+
+       # Take consistent custom-format Postgres dump (skip if using external Postgres)
+       podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+         > "$STAGE/nodus.dump"
+
+       # Stop postgres and master to free ports 80/443/8080 (volumes stay untouched)
+       podman stop nodus-aio-postgres nodus-aio-master
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       # Freeze all writers and ingress (keep postgres running for dump)
+       sudo podman stop nodus-aio-caddy nodus-aio-web nodus-aio-api nodus-aio-media \
+         nodus-aio-feed nodus-aio-scan nodus-aio-prune nodus-aio-calc
+
+       # Take consistent custom-format Postgres dump (skip if using external Postgres)
+       sudo podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+         | sudo tee "$STAGE/nodus.dump" >/dev/null
+
+       # Stop postgres and master to free ports 80/443/8080 (volumes stay untouched)
+       sudo podman stop nodus-aio-postgres nodus-aio-master
+       ```
+     </TabItem>
+   </Tabs>
+
+3. **Export media, web sessions & optional TLS certs**
+
+   Archive `nodus-aio-data` (and optionally `nodus-aio-caddy-data` to carry over issued ACME certificates and avoid Let's Encrypt rate limits):
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker run --rm -v nodus-aio-data:/src:ro -v "$STAGE:/dst" alpine \
+         tar czf /dst/data.tar.gz -C /src .
+
+       # Optional: preserve ACME TLS certs from AIO Caddy
+       docker run --rm -v nodus-aio-caddy-data:/src:ro -v "$STAGE:/dst" alpine \
+         tar czf /dst/caddy-data.tar.gz -C /src .
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       podman run --rm -v nodus-aio-data:/src:ro,Z -v "$STAGE:/dst:Z" alpine \
+         tar czf /dst/data.tar.gz -C /src .
+
+       # Optional: preserve ACME TLS certs from AIO Caddy
+       podman run --rm -v nodus-aio-caddy-data:/src:ro,Z -v "$STAGE:/dst:Z" alpine \
+         tar czf /dst/caddy-data.tar.gz -C /src .
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo podman run --rm -v nodus-aio-data:/src:ro,Z -v "$STAGE:/dst:Z" alpine \
+         tar czf /dst/data.tar.gz -C /src .
+
+       # Optional: preserve ACME TLS certs from AIO Caddy
+       sudo podman run --rm -v nodus-aio-caddy-data:/src:ro,Z -v "$STAGE:/dst:Z" alpine \
+         tar czf /dst/caddy-data.tar.gz -C /src .
+       ```
+     </TabItem>
+   </Tabs>
+
+4. **Prepare Multi-Role `nodus.env`, `Caddyfile`, `compose.yml` & `federation.pem`**
+
+   Create the declarative `compose.yml` from [2.2 Multi-Role Containers](../multi-role/) and `Caddyfile` from [3.1 Reverse Proxy, HTTP/3 & Streaming](../ingress-and-http3/). Populate `nodus.env` (`chmod 0600`) with values from AIO's `config.json`, `db-password`, and `token-enc-key`, plus the new Multi-Role networking settings:
+
+   ```sh
+   # Carried over verbatim from nodus-aio-state
+   NODUS_DOMAIN=nodus.example
+   NODUS_BASE_URL=https://nodus.example
+   NODUS_TITLE="Nodus"
+   NODUS_DESCRIPTION="..."
+   NODUS_CONTACT_EMAIL="admin@nodus.example"
+   NODUS_AUTH_SECURE_COOKIES=true
+   TOKEN_ENC_KEY=<value-from-token-enc-key>   # no NODUS_ prefix
+   POSTGRES_PASSWORD=<value-from-db-password>
+   NODUS_DATABASE_URL=postgres://nodus:<value-from-db-password>@postgres:5432/nodus
+
+   # New Multi-Role settings
+   NODUS_FEDERATION_KEY_PATH=/etc/nodus/keys/federation.pem
+   NODUS_TRUSTED_PROXIES=<edge-subnet-cidr>
+   NODUS_INTERNAL_SOURCES=<web-subnet-cidr>
+   NODUS_VALKEY_URL=redis://valkey:6379
+   NODUS_HYDRATE_URL=http://api:3000
+   # Optional explicit opt-out (nodus-web already auto-hides /admin/aio when AIO is absent)
+   NODUS_AIO_URL=off
+   ```
+
+   Generate `keys/federation.pem` for `nodus-sync-listener` / instance actor signing and assign ownership to UID `10001`:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       sudo mkdir -p /etc/nodus/keys
+       sudo openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+         -out /etc/nodus/keys/federation.pem
+       sudo chown 10001:10001 /etc/nodus/keys/federation.pem
+       sudo chmod 0600 /etc/nodus/keys/federation.pem
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       mkdir -p "$HOME/nodus/keys"
+       openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+         -out "$HOME/nodus/keys/federation.pem"
+       podman unshare chown 10001:10001 "$HOME/nodus/keys/federation.pem"
+       chmod 0600 "$HOME/nodus/keys/federation.pem"
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo mkdir -p /etc/nodus/keys
+       sudo openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+         -out /etc/nodus/keys/federation.pem
+       sudo chown 10001:10001 /etc/nodus/keys/federation.pem
+       sudo chmod 0600 /etc/nodus/keys/federation.pem
+       ```
+     </TabItem>
+   </Tabs>
+
+5. **Restore PostgreSQL (`pgvector`), load `media-data` & run `--migrate-only`**
+
+   Start `postgres` (`pgvector/pgvector:pg15`) and `valkey`, enable the `vector` extension, restore the AIO dump, unpack `media/` and `variants/` into the Multi-Role `media-data` volume (with UID `10001:10001` ownership), and apply any pending migrations once:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       cd /etc/nodus
+       docker compose up -d postgres valkey
+
+       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
+       docker compose exec -T postgres psql -U nodus -d nodus -c \
+         "CREATE EXTENSION IF NOT EXISTS vector;"
+       docker compose exec -T postgres pg_restore -U nodus -d nodus \
+         --no-owner --no-privileges < "$STAGE/nodus.dump"
+
+       # Unpack media originals and variants into Multi-Role volume nodus_media-data
+       docker run --rm -v nodus_media-data:/dst -v "$STAGE:/src:ro" alpine sh -c \
+         'tar xzf /src/data.tar.gz --strip-components=1 -C /dst media 2>/dev/null || tar xzf /src/data.tar.gz -C /dst; chown -R 10001:10001 /dst'
+
+       # Optional: restore ACME TLS certs into nodus_caddy-data
+       # docker run --rm -v nodus_caddy-data:/dst -v "$STAGE:/src:ro" alpine \
+       #   tar xzf /src/caddy-data.tar.gz -C /dst
+
+       # Run any pending migrations before launching replicas
+       docker compose run --rm --no-deps api nodus-api --migrate-only
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       cd "$HOME/nodus"
+       podman compose up -d postgres valkey
+
+       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
+       podman compose exec -T postgres psql -U nodus -d nodus -c \
+         "CREATE EXTENSION IF NOT EXISTS vector;"
+       podman compose exec -T postgres pg_restore -U nodus -d nodus \
+         --no-owner --no-privileges < "$STAGE/nodus.dump"
+
+       # Unpack media originals and variants into Multi-Role volume nodus_media-data
+       podman run --rm -v nodus_media-data:/dst:Z -v "$STAGE:/src:ro,Z" alpine sh -c \
+         'tar xzf /src/data.tar.gz --strip-components=1 -C /dst media 2>/dev/null || tar xzf /src/data.tar.gz -C /dst; chown -R 10001:10001 /dst'
+
+       # Optional: restore ACME TLS certs into nodus_caddy-data
+       # podman run --rm -v nodus_caddy-data:/dst:Z -v "$STAGE:/src:ro,Z" alpine \
+       #   tar xzf /src/caddy-data.tar.gz -C /dst
+
+       # Run any pending migrations before launching replicas
+       podman compose run --rm --no-deps api nodus-api --migrate-only
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       cd /etc/nodus
+       sudo podman compose up -d postgres valkey
+
+       # Enable pgvector and restore AIO database (skip if reusing external Postgres)
+       sudo podman compose exec -T postgres psql -U nodus -d nodus -c \
+         "CREATE EXTENSION IF NOT EXISTS vector;"
+       sudo podman compose exec -T postgres pg_restore -U nodus -d nodus \
+         --no-owner --no-privileges < "$STAGE/nodus.dump"
+
+       # Unpack media originals and variants into Multi-Role volume nodus_media-data
+       sudo podman run --rm -v nodus_media-data:/dst:Z -v "$STAGE:/src:ro,Z" alpine sh -c \
+         'tar xzf /src/data.tar.gz --strip-components=1 -C /dst media 2>/dev/null || tar xzf /src/data.tar.gz -C /dst; chown -R 10001:10001 /dst'
+
+       # Optional: restore ACME TLS certs into nodus_caddy-data
+       # sudo podman run --rm -v nodus_caddy-data:/dst:Z -v "$STAGE:/src:ro,Z" alpine \
+       #   tar xzf /src/caddy-data.tar.gz -C /dst
+
+       # Run any pending migrations before launching replicas
+       sudo podman compose run --rm --no-deps api nodus-api --migrate-only
+       ```
+     </TabItem>
+   </Tabs>
+
+6. **Boot the Multi-Role stack & verify cutover**
+
+   Start all Multi-Role services (or enable your Quadlet units as shown in [2.2 Multi-Role Containers](../multi-role/#native-podman-systemd-quadlets-no-compose-daemon-needed)):
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       cd /etc/nodus
+       docker compose up -d
+       docker compose ps
+       docker compose logs --tail=50 feed calc
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       cd "$HOME/nodus"
+       podman compose up -d
+       podman compose ps
+       podman compose logs --tail=50 feed calc
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       cd /etc/nodus
+       sudo podman compose up -d
+       sudo podman compose ps
+       sudo podman compose logs --tail=50 feed calc
+       ```
+     </TabItem>
+   </Tabs>
+
+   Run this verification checklist before declaring cutover complete:
+
+   - `GET https://<domain>/readyz` returns `200 ok`.
+   - `GET https://<domain>/api/v1/instance` returns the exact original domain, title, and description.
+   - `GET https://<domain>/.well-known/webfinger?resource=acct:<admin>@<domain>` resolves your local actor cleanly.
+   - An existing uploaded `/media/*` attachment loads `200` (not `404`).
+   - Sign in as admin, publish a test post with an image upload, and confirm `/admin` no longer shows **"AIO Orchestrator"**.
+   - Check `feed` and `calc` logs above for zero `TOKEN_ENC_KEY` decryption errors.
+
+7. **Rollback safety net & final AIO cleanup**
+
+   Keep the stopped `nodus-aio-*` containers and volumes intact for **24–72 hours**.
+
+   - **Instant rollback (if needed):** Stop the Multi-Role stack (`compose down` **without** `-v`), start `nodus-aio-master`, unlock port `8080`, and click **Start stack** — AIO's original database and media volumes are completely untouched.
+   - **Final cleanup (once Multi-Role is verified in production):** Remove the stopped AIO containers, network, volumes, and staging directory containing exported secrets:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
+         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
+         nodus-aio-calc nodus-aio-postgres
+       docker network rm nodus-aio-net
+       docker volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
+         nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data
+       rm -rf "$STAGE"
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootless)">
+       ```sh
+       podman rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
+         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
+         nodus-aio-calc nodus-aio-postgres
+       podman network rm nodus-aio-net
+       podman volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
+         nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data
+       rm -rf "$STAGE"
+       ```
+     </TabItem>
+     <TabItem label="Podman (Rootful)">
+       ```sh
+       sudo podman rm nodus-aio-master nodus-aio-caddy nodus-aio-web nodus-aio-api \
+         nodus-aio-media nodus-aio-feed nodus-aio-scan nodus-aio-prune \
+         nodus-aio-calc nodus-aio-postgres
+       sudo podman network rm nodus-aio-net
+       sudo podman volume rm nodus-aio-state nodus-aio-sockets nodus-aio-caddy \
+         nodus-aio-data nodus-aio-postgres nodus-aio-caddy-data
+       sudo rm -rf "$STAGE"
+       ```
+     </TabItem>
+   </Tabs>
+</Steps>
+
+**Next:** [2.4 Fallback Path: Umbrella Binary & Systemd →](../umbrella-and-systemd/)

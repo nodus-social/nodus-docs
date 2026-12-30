@@ -1,9 +1,9 @@
 ---
 title: 4.1 Upgrades, Migrations & Atomic SSR Swaps
-description: Safe forward-only SQL migrations, rolling container updates, tight-disk image pruning, and atomic /usr/local/bin/nodus-server SSR swaps with rollback backups.
+description: Safe forward-only SQL migrations, rolling Docker/Podman container updates, tight-disk pruning, atomic /usr/local/bin/nodus-server swaps, and full BlurHash recomputation.
 ---
 
-import { Steps, Aside } from "@astrojs/starlight/components";
+import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
 
 Nodus schema migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`) are **forward-only and additive within a release**, allowing rolling updates across containers and hosts without taking the entire instance offline. Follow the order below so database state, backend roles, and the SSR shell stay compatible throughout every rollout.
 
@@ -11,35 +11,53 @@ Nodus schema migrations (`0001_init.sql` through `0097_nodus_sync_protocol.sql`)
 
 ```mermaid
 flowchart LR
-  Backup["1. pg_dump &amp; Env Backup"] --> Prune["2. docker image prune -f"]
+  Backup["1. pg_dump &amp; Env Backup"] --> Prune["2. Image Prune"]
   Prune --> Migrate["3. --migrate-only"]
   Migrate --> Backend["4. Rolling Role Restart"]
   Backend --> SSR["5. Atomic SSR Swap"]
-  SSR --> Verify["6. /readyz &amp; journalctl"]
+  SSR --> Verify["6. /readyz &amp; Logs"]
 ```
 
-## 1. Forward-Only Migrations (`--migrate-only`)
+## 1. Backup, Pull & Forward-Only Migrations (`--migrate-only`)
 
 Every backend service runs pending migrations on startup inside a transaction, but in multi-replica deployments it is cleaner to apply migrations **once before restarting replicas** so two containers do not race on DDL locks:
 
-### Docker Compose
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    cd /etc/nodus
 
-```sh
-cd /etc/nodus
+    # Take a safety snapshot first
+    docker compose -f compose.yml exec -T postgres \
+      pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F-%H%M).dump"
 
-# Take a safety snapshot first
-docker compose -f compose.yml exec -T postgres \
-  pg_dump -U nodus -Fc nodus > /var/backups/nodus-$(date +%F-%H%M).dump
+    # Prune old layers first if disk space is tight, then pull
+    docker image prune -f
+    docker compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
 
-# Pull new backend images (prune old layers first if disk space is tight)
-docker image prune -f
-docker compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+    # Apply pending SQL migrations explicitly and exit
+    docker compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    cd /etc/nodus
 
-# Apply pending SQL migrations explicitly and exit
-docker compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
-```
+    # Take a safety snapshot first
+    podman compose -f compose.yml exec -T postgres \
+      pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F-%H%M).dump"
 
-### Umbrella Binary / Systemd
+    # Prune old layers first if disk space is tight, then pull
+    podman image prune -f
+    podman compose -f compose.yml pull api media feed scan prune calc docs propagator sync-provider sync-listener
+
+    # Apply pending SQL migrations explicitly and exit
+    podman compose -f compose.yml run --rm --no-deps api nodus-api --migrate-only
+    ```
+  </TabItem>
+</Tabs>
+
+For bare-metal / systemd installs using the umbrella binary:
 
 ```sh
 sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local/bin/nodus api --migrate-only'
@@ -47,54 +65,82 @@ sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local
 
 ## 2. Rolling Backend Restarts & Tight Disk Hygiene
 
-After `--migrate-only` exits `0`, roll the backend roles and verify `/readyz` returns `200 ok`:
+After `--migrate-only` exits `0`, roll the backend roles (starting internal hubs `propagator` and `docs` first) and verify `/readyz` returns `200 ok`:
 
-```sh
-docker compose -f /etc/nodus/compose.yml up -d \
-  propagator docs sync-provider api media feed scan prune calc sync-listener
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker compose -f /etc/nodus/compose.yml up -d \
+      propagator docs sync-provider api media feed scan prune calc sync-listener
 
-# Verify readiness on the API listener
-curl -fsS http://127.0.0.1:3000/readyz
+    # Verify readiness on the API listener
+    curl -fsS http://127.0.0.1:3000/readyz
 
-# Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
-docker image prune -f
-df -h /
-```
+    # Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
+    docker image prune -f
+    df -h /
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman compose -f /etc/nodus/compose.yml up -d \
+      propagator docs sync-provider api media feed scan prune calc sync-listener
+
+    # Verify readiness on the API listener
+    curl -fsS http://127.0.0.1:3000/readyz
+
+    # Reclaim superseded image layers immediately on small root disks (e.g. ~7-8 GB LXC /)
+    podman image prune -f
+    df -h /
+    ```
+  </TabItem>
+</Tabs>
 
 <Aside type="caution" title="Never extract nodus-web onto a small backend host root disk">
-  The `ghcr.io/nodus-social/nodus-web:main` image carries the full SSR server binary, compiled WASM/CSS assets, and Caddy. On backend hosts with tight `/` partitions (~7–8 GB), unpacking it to disk can fill `/` and crash running containers. Stream it directly off `docker cp` instead.
+  The `ghcr.io/nodus-social/nodus-web:main` image carries the full SSR server binary, compiled WASM/CSS assets, and Caddy. On backend hosts with tight `/` partitions (~7–8 GB), unpacking it to disk can fill `/` and crash running containers. Stream it directly via `cp ... -` to a host with staging space.
 </Aside>
 
 ## 3. Atomic Extraction & Swap of `nodus-web` (Separate SSR Host)
 
-When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host executing **`/usr/local/bin/nodus-server`** (`root:root`, `0755`) and serving **`/srv/nodus/`**, use this streaming swap pattern. It creates a timestamped backup for instant rollback and never unpacks the image onto the backend host's `/`:
+When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host executing **`/usr/local/bin/nodus-server`** (`root:root`, `0755`) and serving **`/srv/nodus/`**, use this streaming swap pattern:
 
 <Steps>
-1. **Pull `nodus-web` briefly on the Docker host and create a stopped container**
+1. **Pull `nodus-web` briefly and stream binary + `/srv/nodus` out**
 
-   ```sh
-   docker image prune -f
-   docker pull ghcr.io/nodus-social/nodus-web:main
-   cid=$(docker create ghcr.io/nodus-social/nodus-web:main)
-   ```
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       STAGE=/tmp/nodus-web-extract
+       rm -rf "$STAGE" && mkdir -p "$STAGE"
 
-2. **Stream binary and `/srv/nodus` assets to a staging directory on a host with space**
+       docker image prune -f
+       docker pull ghcr.io/nodus-social/nodus-web:main
+       cid=$(docker create ghcr.io/nodus-social/nodus-web:main)
+       docker cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
+       docker cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
+       docker rm "$cid"
+       docker rmi ghcr.io/nodus-social/nodus-web:main
+       docker image prune -f
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       STAGE=/tmp/nodus-web-extract
+       rm -rf "$STAGE" && mkdir -p "$STAGE"
 
-   ```sh
-   STAGE=/tmp/nodus-web-extract
-   rm -rf "$STAGE" && mkdir -p "$STAGE"
+       podman image prune -f
+       podman pull ghcr.io/nodus-social/nodus-web:main
+       cid=$(podman create ghcr.io/nodus-social/nodus-web:main)
+       podman cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
+       podman cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
+       podman rm "$cid"
+       podman rmi ghcr.io/nodus-social/nodus-web:main
+       podman image prune -f
+       ```
+     </TabItem>
+   </Tabs>
 
-   docker cp "$cid:/usr/local/bin/nodus-web-server" - | tar -x -C "$STAGE"
-   docker cp "$cid:/srv/nodus" - | tar -x -C "$STAGE"
-
-   docker rm "$cid"
-   docker rmi ghcr.io/nodus-social/nodus-web:main
-   docker image prune -f
-   ```
-
-3. **Atomically swap `/usr/local/bin/nodus-server` and `/srv/nodus` with a timestamped backup**
-
-   Run on the SSR host (adjust paths if staging over `scp`/SSH stream):
+2. **Atomically swap `/usr/local/bin/nodus-server` and `/srv/nodus` with a timestamped backup**
 
    ```sh
    TS=$(date +%Y%m%d-%H%M%S)
@@ -102,7 +148,6 @@ When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host exe
    cp -a /usr/local/bin/nodus-server "/usr/local/bin/nodus-server.bak-$TS"
    mv -f "/usr/local/bin/nodus-server.new" /usr/local/bin/nodus-server
 
-   # Swap static assets and preserve ownership expected by Caddy / SSR
    rsync -a --delete "$STAGE/nodus/" /srv/nodus/
    chown -R caddy:caddy /srv/nodus
 
@@ -110,7 +155,7 @@ When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host exe
    rm -rf "$STAGE"
    ```
 
-4. **Verify service health and clean logs**
+3. **Verify service health and clean logs**
 
    ```sh
    systemctl is-active nodus-ssr.service
@@ -123,19 +168,73 @@ When `nodus-web-server` runs via `nodus-ssr.service` on a separate edge host exe
   If your jump/hypervisor host uses `fish` as its default login shell, wrap multi-line heredoc rollouts in `ssh root@edge-host bash -s <<'EOF' ... EOF` so POSIX shell syntax (`$()`, `&&`, variable assignment) executes reliably.
 </Aside>
 
-## 4. Rollback Procedures
+## 4. Recomputing All BlurHashes (Maintenance Backfill)
+
+After upgrading the BlurHash encoder, restoring historical media without placeholders, or fixing missing video/AVIF preview dimensions, you can trigger a full BlurHash recomputation pass in either of two ways:
+
+### Option A: One-Shot CLI (`nodus-api --recompute-blurhashes`)
+
+Run it as a one-shot job so it scans local originals and eligible cached media, regenerates placeholders + probed dimensions (via `image` and `ffmpeg`/`ffprobe` fallback), updates PostgreSQL, and exits without starting the HTTP server:
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker compose -f /etc/nodus/compose.yml run --rm --no-deps \
+      api nodus-api --recompute-blurhashes
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman compose -f /etc/nodus/compose.yml run --rm --no-deps \
+      api nodus-api --recompute-blurhashes
+    ```
+  </TabItem>
+</Tabs>
+
+On systemd/bare-metal hosts:
+
+```sh
+sudo -u nodus bash -c 'set -a; source /etc/nodus-backend.env; set +a; /usr/local/bin/nodus-api --recompute-blurhashes'
+```
+
+### Option B: Admin HTTP Endpoint (`POST /api/v1/admin/media/recompute-blurhashes`)
+
+Trigger the same backfill online using an administrator bearer token with `admin:write` scope (no API restart needed):
+
+```sh
+curl -fsS -X POST "https://nodus.example/api/v1/admin/media/recompute-blurhashes" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+<Aside type="note" title="Coordinate CPU budget during recomputation">
+  Decoding images and invoking `ffmpeg` for video keyframes is CPU-intensive. On busy instances, run `--recompute-blurhashes` during off-peak hours or cap concurrency so interactive API latency stays flat. Verify remaining nulls afterward using the SQL check in [4.2 Health Checks, Pruning & Troubleshooting](../monitoring-and-maintenance/).
+</Aside>
+
+## 5. Rollback Procedures
 
 - **SSR binary rollback:** Because the old binary is preserved at `/usr/local/bin/nodus-server.bak-<timestamp>`, rolling back takes seconds:
   ```sh
   mv -f /usr/local/bin/nodus-server.bak-<timestamp> /usr/local/bin/nodus-server
   systemctl restart nodus-ssr.service
   ```
-- **Backend image rollback:** Pin your previous image tag (for example `sha-<short>` or `v0.x.y`) in `compose.yml` and run `docker compose up -d`. Because migrations are additive within a release, rolling back one minor/patch release usually requires no database downgrade.
-- **Database restore (disaster recovery only):** Restore your `pg_dump -Fc` snapshot into a clean database with `pg_restore -U nodus -d nodus --clean --if-exists /var/backups/nodus-<ts>.dump`. Never attempt to manually edit `_sqlx_migrations` rows unless directed by release notes.
+- **Backend image rollback:** Pin your previous image tag (for example `sha-<short>` or `v0.x.y`) in `compose.yml` and recreate:
+  <Tabs syncKey="container-runtime">
+    <TabItem label="Docker">
+      ```sh
+      docker compose -f /etc/nodus/compose.yml up -d
+      ```
+    </TabItem>
+    <TabItem label="Podman">
+      ```sh
+      podman compose -f /etc/nodus/compose.yml up -d
+      ```
+    </TabItem>
+  </Tabs>
+- **Database restore (disaster recovery only):** Restore your `pg_dump -Fc` snapshot into a clean database with `pg_restore -U nodus -d nodus --clean --if-exists /var/backups/nodus-<ts>.dump`. Never manually edit `_sqlx_migrations` rows unless instructed by release notes.
 
-## 5. Dependency Push Order (Source Builds)
+## 6. Dependency Push Order (Source Builds)
 
-If you build Nodus images from source or CI forks instead of pulling `ghcr.io/nodus-social/*`, always push repositories in dependency order because downstream CI checks out upstream `main`:
+If you build Nodus images from source instead of pulling `ghcr.io/nodus-social/*`, always push repositories in dependency order because downstream CI checks out upstream `main`:
 
 1. `sdk/` and `server-sdk/` first
 2. `recommender/`, `nodus-backend/`, and `web/` second

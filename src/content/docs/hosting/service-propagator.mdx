@@ -1,0 +1,83 @@
+---
+title: "5.4.1 nodus-propagator (SSE Push & Micro-Batching)"
+description: Operational guide for nodus-propagator covering :3008 SSE and :3009 gRPC endpoints, 150ms in-memory coalescing, Caddy flush_interval -1, and consistent-hash scaling caveats.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-propagator` is a lightweight, zero-database push hub that receives domain events over internal gRPC (`nodus.events.EventPropagator` on `:3009`), coalesces bursty duplicates inside a short micro-batch window (`150ms` default), and fans out batched Server-Sent Events (SSE) on `:3008` (`/api/v1/stream/topics`).
+
+## 1. Runtime Behavior & Lifecycle
+
+- **In-memory coalescing:** Incoming events are inserted into a `BTreeMap` keyed by `(topic, kind, entity_id)` — repeated updates to the same entity inside the micro-batch window overwrite the pending entry so subscribers receive only the latest state.
+- **Dual flush trigger:** The buffer flushes either when `NODUS_PROPAGATOR_BATCH_MS` elapses (default `150ms`, clamped `25–5000ms`) or when the pending map hits `NODUS_PROPAGATOR_MAX_BATCH` entries (default `100`, clamped `1–5000`).
+- **Topic fan-out:** Flushed batches are grouped per topic (`status:<id>`, `account:<id>:followers`, `account:<id>:following`, `user:<id>`) and broadcast through a `tokio::sync::broadcast` ring buffer (capacity `4096`).
+- **SSE keep-alive:** Connected clients receive an SSE keep-alive comment every `20s` to hold proxies open cleanly.
+- **Health endpoint:** `GET /healthz` returns `200 ok`.
+
+## 2. Statefulness & External Dependencies
+
+- **No PostgreSQL or disk state:** `nodus-propagator` is **purely in-memory** — it needs no database connection, no media volume, and no signing keys.
+- **Publishers:** `nodus-api` pushes events to `NODUS_PROPAGATOR_GRPC_URL` (e.g. `http://propagator:3009`).
+- **Edge proxy:** Caddy exposes `GET /api/v1/stream/topics` with **`flush_interval -1`** and no read timeout so SSE frames reach browsers immediately instead of stalling in proxy buffers.
+
+## 3. Distribution & Scaling Options
+
+**Default recommendation: run 1 replica.** One single `nodus-propagator` instance handles thousands of concurrent SSE clients comfortably in a few dozen megabytes of RAM.
+
+<Aside type="caution" title="Distribution caveat for >1 replica">
+  Because the pending coalesce map and `broadcast::channel(4096)` live strictly in process memory, **round-robin load balancing breaks delivery**: if `nodus-api` publishes `status:42` to replica A while a browser streams `status:42` from replica B, the browser never sees the update. If you scale beyond `1` replica, you must configure **identical consistent topic-hash routing on both** gRPC publishers (routing each topic key to the same replica) **and** Caddy (routing `?topics=` to that same replica).
+</Aside>
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker run -d --name nodus-propagator --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3008 \
+      -e NODUS_PROPAGATOR_GRPC_BIND=0.0.0.0:3009 \
+      -e NODUS_PROPAGATOR_BATCH_MS=150 \
+      -e NODUS_PROPAGATOR_MAX_BATCH=100 \
+      ghcr.io/nodus-social/nodus-backend-propagator:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name nodus-propagator --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3008 \
+      -e NODUS_PROPAGATOR_GRPC_BIND=0.0.0.0:3009 \
+      -e NODUS_PROPAGATOR_BATCH_MS=150 \
+      -e NODUS_PROPAGATOR_MAX_BATCH=100 \
+      ghcr.io/nodus-social/nodus-backend-propagator:main
+    ```
+  </TabItem>
+</Tabs>
+
+Minimal Caddy snippet for the public SSE route (note plain `text` fence):
+
+```text
+handle /api/v1/stream/topics* {
+    reverse_proxy propagator:3008 {
+        flush_interval -1
+        transport http {
+            read_timeout 0
+        }
+    }
+}
+```
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Typical Footprint |
+| --- | --- |
+| **CPU** | Very low (`<0.2 vCPU` for typical communities) |
+| **RAM** | `16–64 MiB` (grows linearly with open SSE socket count) |
+| **File descriptors** | Raise `nofile` limit if expecting `>10,000` concurrent SSE streams |
+
+Key variables: `NODUS_BIND` (`0.0.0.0:3008`), `NODUS_PROPAGATOR_GRPC_BIND` (`0.0.0.0:3009`), `NODUS_PROPAGATOR_BATCH_MS` (`150`), `NODUS_PROPAGATOR_MAX_BATCH` (`100`). Never expose gRPC port `:3009` on a public interface — keep it on the `internal` network or loopback.
+
+## 5. Failure Blast Radius & Recovery
+
+- **Safe omission / non-fatal outage:** If `nodus-propagator` stops or is omitted entirely, core APIs, timelines, auth, media, and federation continue working. Only topic-batched real-time SSE updates pause (clients reconnect automatically when the service returns).
+- **Recovery:** Restart the container or systemd unit. Because state is ephemeral, recovery is instantaneous — zero migrations, zero queue replay.
+
+**Next:** [5.4.2 nodus-docs (Push OpenAPI Aggregator) →](../service-docs/)

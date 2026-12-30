@@ -1,0 +1,89 @@
+---
+title: 4.2 Developing nodus-prune
+description: Hourly retention sweeps in crates/prune and services/prune, all five store compaction calls, Control gRPC triggers, and how to author safe bounded sweeps.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-prune` keeps PostgreSQL and disk storage bounded without stalling user-facing queries. It executes five independent, idempotent cleanup passes on an hourly clock and also listens on gRPC `Control` so operators can trigger an immediate pass.
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/
+  - services/prune/src/
+    - main.rs (calls nodus_server_prune::run)
+  - crates/prune/src/
+    - lib.rs (re-exports run)
+    - run.rs (plan(), run(), Control gRPC Worker, hourly sweep())
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_prune::run` opens the `PgPool`, mounts the optional gRPC `Control` service (accepting `work == ""` or `work == "prune"` to wake `Arc<tokio::sync::Notify>`), and spawns `sweep(store, wake)`.
+
+The loop runs every **`TICK = 3600s`** (1 hour) — aligned with the 24-hour grace window on media originals — and invokes **all five store cleanup passes sequentially**, logging and continuing if any single pass fails:
+
+```mermaid
+flowchart TD
+  TICK["Hourly TICK (3600s) or gRPC wake"]
+  MEDIA["1. runtime::prune_media(&store)"]
+  ACCT["2. accounts::purge_due(pool, 100)"]
+  PREV["3. link_previews::prune(pool)"]
+  REM["4. statuses::prune_unreferenced_remote"]
+  SYNC["5. sync::compact_expired(pool, retention)"]
+
+  TICK --> MEDIA
+  MEDIA --> ACCT
+  ACCT --> PREV
+  PREV --> REM
+  REM --> SYNC
+```
+
+### The Five Hourly Passes
+
+| # | Call | Batch / Retention | Purpose |
+| --- | --- | --- | --- |
+| 1 | `runtime::prune_media(&store)` | 24 h grace on originals; `compressed` TTL | Deletes un-opted originals and expired media variants |
+| 2 | `accounts::purge_due(pool, 100)` | `100` tombstones / tick | Scrubs due account tombstones (`emojis`, `roles`, profile fields) |
+| 3 | `link_previews::prune(pool)` | 7-day URL cache + soft-deleted statuses | Removes stale URL cache rows and orphaned status previews |
+| 4 | `statuses::prune_unreferenced_remote(pool, days, 500)` | `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`; `0` disables), max `500` / tick | Evicts unreferenced cached remote statuses |
+| 5 | `sync::compact_expired(pool, secs)` | `NODUS_SYNC_EVENT_RETENTION_SECS` (default `604800`, min `3600`) | Deletes expired `sync_event` & lease rows and **atomically advances `sync_meta.log_floor_seq`** |
+
+<Aside type="caution" title="Atomic log_floor_seq Compaction">
+  `sync::compact_expired` must always advance `sync_meta.log_floor_seq` in the **same transaction** that deletes expired `sync_event` rows. That guarantees reconnecting listeners immediately get `410 cursor_expired` with exact bounds instead of silently missing deletes.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+- **Database only:** `nodus-prune` does not serve HTTP traffic and never calls `nodus-api`. Every pass calls typed helpers in `nodus_server_store` or `nodus_server_runtime`.
+- **Environment knobs:**
+  - `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`; `0` skips pass 4 cleanly).
+  - `NODUS_SYNC_EVENT_RETENTION_SECS` (default `604_800` / 7 days; values `< 3_600` fall back to default).
+- **gRPC control:** `TriggerRequest { work: "prune" }` (or empty string) wakes the sweep immediately via `self.wake.notify_one()`.
+
+## Step-by-Step Recipe: Author a Safe Retention Sweep
+
+When adding a sixth sweep (for example, pruning expired translation cache rows or old audit entries):
+
+<Steps>
+  1. **Add a bounded, idempotent store function in `crates/store/src/`** using `LIMIT $batch` (for example `100`–`500` rows per tick) so locks stay brief and WAL spikes stay small.
+  2. **Avoid cross-table cascades that hold long row locks:** Delete leaf rows first and make repeated runs on an empty set return `Ok(0)` cleanly.
+  3. **Make the retention window configurable** via an env helper in `crates/prune/src/run.rs` with a safe default and sensible floor (or `0` to disable), matching `remote_status_retention_days()`.
+  4. **Call the new pass inside `sweep()`** using the same `match` pattern that logs `Ok(0)` silently, logs positive counts at `info!`, and logs errors at `warn!` without aborting subsequent passes.
+  5. **Keep `nodus-backend` edition 2021 conventions** (no `let` chains) and add a targeted store unit/integration test verifying both retention cutoffs and idempotency.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-prune --all-targets -- -D warnings
+
+# Dry-run or start standalone
+cargo run -p nodus -- prune --dry-run
+cargo run -p nodus-prune
+```
+
+Next: [5.1 Developing nodus-propagator](../service-propagator/).

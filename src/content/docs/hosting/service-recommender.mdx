@@ -1,0 +1,102 @@
+---
+title: "5.6.1 nodus-feed & nodus-calc (Discovery & Ranking)"
+description: Operational guide for nodus-feed (stateless HTTP) and nodus-calc (heavy crawler/compute worker) covering shared ENGINE_SCHEMA, TOKEN_ENC_KEY, RedisBudget scaling, kinds specialization, and optional omission.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+Nodus's recommendation and discovery engine splits cleanly into two processes that communicate **exclusively through PostgreSQL (`ENGINE_SCHEMA`)** — never via direct HTTP calls — so either can be restarted, scaled, or omitted independently:
+
+- **`nodus-feed` (light, stateless HTTP):** Serves recommendation, browse, and sync-authorization endpoints (`POST /api/v1/sync/authorize`).
+- **`nodus-calc` (heavy worker):** Performs every outbound crawl, similarity/affinity recompute, model fitting, and engine retention sweep.
+
+## 1. Runtime Behavior & Lifecycle
+
+### `nodus-feed`
+
+- Binds `NODUS_BIND` (`0.0.0.0:3000`, typically `:3002` in systemd), prepares `ENGINE_SCHEMA`, and loads `TOKEN_ENC_KEY` to seal stored instance OAuth tokens.
+- If `TOKEN_ENC_KEY` is **missing**, `nodus-feed` still starts and logs a warning — `/api/v1/meta` advertises `sync_token` while `POST /api/v1/sync/authorize` returns `503 sync_disabled`. If `TOKEN_ENC_KEY` is **present but invalid**, startup fails immediately.
+
+### `nodus-calc`
+
+- Requires **`TOKEN_ENC_KEY`** at startup (exits with an error if unset because it must unseal tokens written by `nodus-feed`).
+- Runs a `Worker` loop consuming queued crawl/compute jobs filtered by its configured `kinds`, plus a **15-minute maintenance clock** (`MAINTENANCE_INTERVAL = 900s`) that enqueues daily retention and follow-through recounts.
+- Exposes optional gRPC `Control` (`""` or `"calc"`) to trigger a maintenance tick immediately.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ with `pgvector` (required when enabled):** Both roles share `ENGINE_SCHEMA` via `NODUS_DATABASE_URL` (`calc` also maps `DATABASE_URL` automatically if unset).
+- **`TOKEN_ENC_KEY` (must match exactly in both `feed` and `calc`):** Base64-encoded 32-byte key (**no `NODUS_` prefix**). Generate once with `openssl rand -base64 32`.
+- **Redis / Valkey (`REDIS_URL`):** Optional for a single `nodus-calc` replica; **essential when running `>1` `nodus-calc` replica**.
+- **Outbound HTTP egress (`nodus-calc` only):** Crawls remote Mastodon/Fediverse instances under configured per-host rate budgets (`max_rps_per_host` × `budget_fraction`).
+
+## 3. Distribution & Scaling Options
+
+### Scaling `nodus-feed`
+
+`nodus-feed` is **completely stateless** and scales horizontally like any standard HTTP API behind Caddy.
+
+### Scaling `nodus-calc` & Why `RedisBudget` Matters
+
+<Aside type="caution" title="Never scale nodus-calc >1 replica without REDIS_URL">
+  Without `REDIS_URL`, `nodus-calc` falls back to `InMemoryBudget` (per-process rate limiting). If you run `3` replicas without Redis, every crawled Fediverse instance receives **`3×` the configured per-host request rate**, risking IP bans and `429` storms. Configuring `REDIS_URL` activates **`RedisBudget`**, sharing one atomic per-host request budget across every `calc` replica regardless of host placement.
+</Aside>
+
+- **Worker `kinds` specialization:** Configure different `nodus-calc` pools with distinct job `kinds` so fast interactive sync jobs are never starved behind slow similarity/embedding recomputes or retention jobs.
+- **Running cleanly without the recommender:** Both `nodus-feed` and `nodus-calc` are **100% optional**. If you do not want algorithmic discovery or external instance crawling, omit both services from Compose, Quadlet, or systemd — core timelines, local/federated feeds, search, and ActivityPub/NSP federation work identically.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Stateless feed service
+    docker run -d --name nodus-feed --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_BIND=0.0.0.0:3000 \
+      ghcr.io/nodus-social/nodus-backend-feed:main
+
+    # Compute worker with shared RedisBudget (safe to scale >1 replica)
+    docker run -d --name nodus-calc --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e REDIS_URL=redis://valkey:6379 \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3103 \
+      ghcr.io/nodus-social/nodus-backend-calc:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Stateless feed service
+    podman run -d --name nodus-feed --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_BIND=0.0.0.0:3000 \
+      ghcr.io/nodus-social/nodus-backend-feed:main
+
+    # Compute worker with shared RedisBudget (safe to scale >1 replica)
+    podman run -d --name nodus-calc --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e REDIS_URL=redis://valkey:6379 \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3103 \
+      ghcr.io/nodus-social/nodus-backend-calc:main
+    ```
+  </TabItem>
+</Tabs>
+
+## 4. Resource Profile & Key Env Vars
+
+| Service | CPU | RAM | Notes |
+| --- | --- | --- | --- |
+| **`nodus-feed`** | `0.25–0.5 vCPU` | `64–192 MiB` | Low latency HTTP reads from `ENGINE_SCHEMA` |
+| **`nodus-calc`** | `1–4+ vCPU` | `512 MiB–4 GiB` | Bursty during similarity recomputes & crawls; isolate with `--cpus` / `CPUQuota=` |
+
+Key variables: `NODUS_DATABASE_URL`, `TOKEN_ENC_KEY` (**no `NODUS_` prefix**; identical in `feed` & `calc`), `REDIS_URL` (`RedisBudget`), `NODUS_BIND` (`feed`), `NODUS_TELEMETRY_SOCKET` **or** `NODUS_TELEMETRY_BIND` (`calc`).
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-calc` is down:** `nodus-feed` keeps serving previously computed recommendations, and all core Nodus features keep working. Queued refresh/crawl jobs accumulate safely in Postgres and drain automatically once `nodus-calc` restarts.
+- **If `nodus-feed` is down:** Recommendation/browse tabs and sync authorization return `502`/`503`. Standard Mastodon/Misskey timelines, posting, media, and federation continue unaffected.
+- **Recovery:** Verify `TOKEN_ENC_KEY` matches in both services (rotating it invalidates previously sealed tokens), confirm `pgvector` extension health, restart, and optionally trigger a maintenance tick via `grpcurl -plaintext -d '{"work":"calc"}' 127.0.0.1:3103 nodus.control.Control/Trigger`.
+
+## Continue to Book 3
+
+You have completed Book 2 (Server Hosting, Deployment Paths, Day-2 Operations, and Service-by-Service Distribution). Next, dive into the wire protocols, federation contracts, and invariants running between these services:
+
+**[Continue to Book 3: Protocols & Federation →](../../protocols/)**

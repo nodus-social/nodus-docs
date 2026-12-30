@@ -1,64 +1,175 @@
 ---
-title: 2.1 Quick Start with Nodus AIO
-description: Single-host Nodus deployment using the Nextcloud-AIO-style nodus-aio master container, loopback security invariant INV-HOST-01, volumes, and upgrades.
+title: "2.1 Deployment Path 1: Nodus AIO"
+description: Deep single-host deployment guide for nodus-aio using Docker or Podman (rootful and rootless), SELinux labeling, Quadlet supervision, backups, upgrades, and graduation criteria.
 ---
 
-import { Steps, Aside } from "@astrojs/starlight/components";
+import { Tabs, TabItem, Steps, Aside } from "@astrojs/starlight/components";
 
-`ghcr.io/nodus-social/nodus-aio` is a Nextcloud-AIO-style **master container** that runs a setup wizard, owns the Docker socket, and orchestrates one sibling container per Nodus role on the same Docker host. It is the fastest path to a clean single-host self-hosted instance.
+`ghcr.io/nodus-social/nodus-aio` is a Nextcloud-AIO-style **master container** that runs a browser setup wizard, mounts the container engine's Unix socket, and orchestrates one sibling container per Nodus role on the same host. All backend traffic stays inside a shared Unix socket volume (`/var/run/app`) — only Caddy binds public ports.
 
 ```mermaid
 flowchart TD
   Op["Operator (SSH Tunnel)"] -->|"127.0.0.1:8080"| Master["nodus-aio-master"]
-  Master -->|"docker.sock"| Sock["Docker Engine"]
-  Sock --> Caddy["caddy (:80 / :443)"]
+  Master -->|"engine socket"| Engine["Docker / Podman Engine"]
+  Engine --> Caddy["caddy (:80 / :443)"]
   Caddy -->|"Unix sockets /var/run/app"| Roles["api / media / feed / web"]
   Roles --> Pg["postgres:15-bookworm"]
 ```
 
 <Aside type="caution" title="INV-HOST-01 — Keep Port 8080 Strictly on Loopback">
-  Because `nodus-aio-master` mounts `/var/run/docker.sock` to create and manage sibling containers, access to port `8080` is **root-equivalent administrative control** over the Docker host. Always bind it to `127.0.0.1:8080:8080` and reach it via SSH port forwarding or an authenticated private proxy — never expose port `8080` to the public internet.
+  Because `nodus-aio-master` mounts the Docker or Podman API socket to create and manage sibling containers, access to port `8080` is **root-equivalent administrative control** over the container engine (and root-equivalent on the host for rootful engines). Always bind `-p 127.0.0.1:8080:8080` and reach it via SSH port forwarding or an authenticated private proxy — never expose port `8080` to the public internet.
 </Aside>
 
 ## Supported Host Requirements
 
-- Linux host with Docker Engine `20.10`–`28` (API `v1.41+`) or Podman's compatible Unix socket.
-- One AIO stack per Docker host (volume, container, and network names use the fixed `nodus-aio-*` prefix).
-- Override the Docker socket path with `DOCKER_SOCKET` if running rootless Podman/Docker.
-- Ports `80/tcp` and `443/tcp` (and ideally `443/udp`) free on the host when using `auto` TLS mode.
+- Linux host with **Docker Engine `20.10`–`28`** (API `v1.41+`) or **Podman `4.x`–`5.x`** with the Docker-compatible socket enabled (`podman.socket`).
+- One AIO stack per container engine (volume, container, and network names use the fixed `nodus-aio-*` prefix).
+- Override the socket path inside the master via `DOCKER_SOCKET` when running rootless Podman or a custom daemon socket.
+- Free ports `80/tcp`, `443/tcp`, and `443/udp` when using `auto` TLS mode (rootless Podman needs `net.ipv4.ip_unprivileged_port_start=80` to bind low ports directly).
 
 ## Step-by-Step Installation
 
 <Steps>
-1. **Create the three master-mounted named volumes**
+1. **Enable the container engine socket (Podman only)**
+
+   Docker enables `/var/run/docker.sock` automatically. On Podman, enable the Docker-compatible API socket and (for rootless hosts) keep user services alive across SSH disconnects:
+
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       # Verify Docker Engine and API socket are active
+       systemctl is-active docker
+       ls -la /var/run/docker.sock
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       # Rootful Podman (runs containers as root, binds 80/443 directly)
+       sudo systemctl enable --now podman.socket
+       ls -la /run/podman/podman.sock
+
+       # Rootless Podman (recommended when SELinux/unprivileged isolation matters)
+       systemctl --user enable --now podman.socket
+       sudo loginctl enable-linger "$USER"
+       ls -la "$XDG_RUNTIME_DIR/podman/podman.sock"
+
+       # Allow rootless containers to bind ports 80/443 (if using auto TLS)
+       echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/99-nodus-ports.conf
+       sudo sysctl --system
+       ```
+     </TabItem>
+   </Tabs>
+
+2. **Create the three master-mounted named volumes**
 
    Creating them explicitly makes the ownership model clear before starting the master container:
 
-   ```sh
-   docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
-   ```
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker volume create nodus-aio-state nodus-aio-sockets nodus-aio-caddy
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       podman volume create nodus-aio-state
+       podman volume create nodus-aio-sockets
+       podman volume create nodus-aio-caddy
+       ```
+     </TabItem>
+   </Tabs>
 
-2. **Start `nodus-aio-master` bound strictly to loopback**
+3. **Start `nodus-aio-master` bound strictly to loopback**
 
-   ```sh
-   docker run -d --name nodus-aio-master --restart unless-stopped \
-     -p 127.0.0.1:8080:8080 \
-     -v /var/run/docker.sock:/var/run/docker.sock \
-     -v nodus-aio-state:/var/lib/nodus-aio \
-     -v nodus-aio-sockets:/var/run/app \
-     -v nodus-aio-caddy:/etc/caddy \
-     ghcr.io/nodus-social/nodus-aio:latest
-   ```
+   On SELinux-enforcing hosts (Fedora, RHEL, Rocky, Alma), Podman requires either `:Z` on bind mounts or `--security-opt label=disable` so the master container can connect to the host's `podman.socket` label.
 
-3. **Read the generated setup passphrase**
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker run -d --name nodus-aio-master --restart unless-stopped \
+         -p 127.0.0.1:8080:8080 \
+         -v /var/run/docker.sock:/var/run/docker.sock \
+         -v nodus-aio-state:/var/lib/nodus-aio \
+         -v nodus-aio-sockets:/var/run/app \
+         -v nodus-aio-caddy:/etc/caddy \
+         ghcr.io/nodus-social/nodus-aio:latest
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       # Rootful Podman (SELinux-enforcing safe with label=disable for the socket)
+       sudo podman run -d --name nodus-aio-master --restart unless-stopped \
+         --security-opt label=disable \
+         -p 127.0.0.1:8080:8080 \
+         -e DOCKER_SOCKET=/var/run/docker.sock \
+         -v /run/podman/podman.sock:/var/run/docker.sock:Z \
+         -v nodus-aio-state:/var/lib/nodus-aio:Z \
+         -v nodus-aio-sockets:/var/run/app:Z \
+         -v nodus-aio-caddy:/etc/caddy:Z \
+         ghcr.io/nodus-social/nodus-aio:latest
+
+       # Rootless Podman alternative (run as your unprivileged user)
+       podman run -d --name nodus-aio-master --restart unless-stopped \
+         --security-opt label=disable \
+         -p 127.0.0.1:8080:8080 \
+         -e DOCKER_SOCKET=/var/run/docker.sock \
+         -v "$XDG_RUNTIME_DIR/podman/podman.sock:/var/run/docker.sock:Z" \
+         -v nodus-aio-state:/var/lib/nodus-aio:Z \
+         -v nodus-aio-sockets:/var/run/app:Z \
+         -v nodus-aio-caddy:/etc/caddy:Z \
+         ghcr.io/nodus-social/nodus-aio:latest
+       ```
+     </TabItem>
+   </Tabs>
+
+   <Aside type="tip" title="Supervise nodus-aio-master with Podman Quadlet">
+     For Podman 4.4+, place a unit file at `/etc/containers/systemd/nodus-aio-master.container` (rootful) or `~/.config/containers/systemd/nodus-aio-master.container` (rootless) so systemd manages restarts across reboots instead of `--restart unless-stopped`:
+
+     ```ini
+     [Unit]
+     Description=Nodus AIO Master Container
+     After=podman.socket
+     Requires=podman.socket
+
+     [Container]
+     Image=ghcr.io/nodus-social/nodus-aio:latest
+     ContainerName=nodus-aio-master
+     SecurityLabelDisable=true
+     PublishPort=127.0.0.1:8080:8080
+     Environment=DOCKER_SOCKET=/var/run/docker.sock
+     Volume=%t/podman/podman.sock:/var/run/docker.sock:Z
+     Volume=nodus-aio-state.volume:/var/lib/nodus-aio:Z
+     Volume=nodus-aio-sockets.volume:/var/run/app:Z
+     Volume=nodus-aio-caddy.volume:/etc/caddy:Z
+
+     [Service]
+     Restart=always
+
+     [Install]
+     WantedBy=default.target
+     ```
+
+     Run `systemctl --user daemon-reload && systemctl --user start nodus-aio-master`. For rootful Quadlets, replace `%t/podman/podman.sock` with `/run/podman/podman.sock` and drop `--user`.
+   </Aside>
+
+4. **Read the generated setup passphrase**
 
    The passphrase is written once to `/var/lib/nodus-aio/passphrase` inside `nodus-aio-state` and printed on first boot:
 
-   ```sh
-   docker logs nodus-aio-master | grep passphrase
-   ```
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker logs nodus-aio-master | grep passphrase
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       podman logs nodus-aio-master | grep passphrase
+       ```
+     </TabItem>
+   </Tabs>
 
-4. **Tunnel to the wizard (if installing on a remote server)**
+5. **Tunnel to the wizard (if installing on a remote server)**
 
    From your workstation, forward local port `8080` to the server's loopback interface:
 
@@ -68,29 +179,29 @@ flowchart TD
 
    Open `http://127.0.0.1:8080` in your browser and unlock with the passphrase. Sessions live in master memory (`HttpOnly; SameSite=Strict` cookie), so you will unlock again after restarting `nodus-aio-master`.
 
-5. **Configure your instance and bootstrap the first admin**
+6. **Configure domain, TLS mode, and bootstrap admin**
 
    Fill in:
    - **Domain** (e.g. `nodus.example`) and **public base URL** (e.g. `https://nodus.example`).
    - **Title**, description, and contact email.
    - **TLS mode**:
      - `auto` — Caddy obtains ACME certificates automatically (maps `http_port` → `80` and `https_port` → `443`).
-     - `proxy` — Caddy serves plain HTTP on container port `8080` (host `http_port`, default `80`) behind your own TLS reverse proxy.
-     - `http` — Plain HTTP for local lab testing only.
+     - `proxy` (external TLS) — Caddy serves plain HTTP on container port `8080` (host `http_port`, default `80`) behind your own TLS reverse proxy or Cloudflare Tunnel.
+     - `http` (TLS off) — Plain HTTP for local lab testing only. Do not use with real user credentials over untrusted networks.
    - **Image tag** — `latest` or a pinned release tag such as `v0.1.0`.
    - **First administrator** — email, username, and password. These bootstrap env vars are passed **only** to `nodus-api` on first boot (so sibling roles never race the unique index). Leaving the password blank on a later save keeps the stored one.
 
    Click **Save & start stack**. The master writes the Caddyfile, pulls sibling images, waits for `postgres` to report healthy, and brings up every role.
 </Steps>
 
-## Containers & Volumes Managed by AIO
+## Internal Unix Socket Bridge & Managed Volumes
 
-All sibling containers carry `nodus.aio.managed=true`, `nodus.aio.role=<role>`, and `nodus.aio.revision=per-role-v1`. Only `caddy` publishes host ports; backend services communicate over shared Unix sockets under `/var/run/app`:
+All sibling containers carry `nodus.aio.managed=true`, `nodus.aio.role=<role>`, and `nodus.aio.revision=per-role-v1`. Only `caddy` publishes host ports; backend services communicate over shared Unix sockets under `/var/run/app`, eliminating internal TCP port collisions and loopback overhead:
 
 - **Ingress sockets:** `api.sock`, `media.sock`, `feed.sock`, `shell.sock`.
 - **Telemetry / control sockets:** `api-telemetry.sock`, `media-telemetry.sock`, `feed-telemetry.sock`, `scan.sock`, `prune.sock`, `calc.sock`.
 
-Non-root services run as uid `10001` (`nodus`). Caddy runs as root inside its container to bind ports `80`/`443`.
+Non-root services run as UID `10001` (`nodus`). Caddy runs as root inside its container to bind ports `80`/`443` (under rootless Podman, UID `0` inside the user namespace maps safely to your unprivileged host user).
 
 | Volume | Mounted at | Purpose |
 | --- | --- | --- |
@@ -101,11 +212,50 @@ Non-root services run as uid `10001` (`nodus`). Caddy runs as root inside its co
 | `nodus-aio-postgres` | postgres `/var/lib/postgresql/data` | PostgreSQL 15 data cluster |
 | `nodus-aio-caddy-data` | caddy `/var/lib/nodus/caddy` | TLS certificates and Caddy state |
 
-<Aside type="note" title="Back up AIO volumes manually">
-  The AIO API does not include automated backup/restore yet. Before major upgrades or host maintenance, back up `nodus-aio-state`, `nodus-aio-data`, and run `pg_dump` from the `postgres` container.
-</Aside>
+## Backups
 
-## Control API & Upgrading AIO
+Before major upgrades or host maintenance, back up three pieces together (`nodus-aio-state`, `nodus-aio-data`, and a logical PostgreSQL dump):
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    mkdir -p /var/backups/nodus-aio
+    TS=$(date +%F-%H%M)
+
+    # 1. Logical Postgres dump
+    docker exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+      > "/var/backups/nodus-aio/db-$TS.dump"
+
+    # 2. Master config & TOKEN_ENC_KEY
+    docker run --rm -v nodus-aio-state:/src:ro -v /var/backups/nodus-aio:/dst alpine \
+      tar czf "/dst/state-$TS.tar.gz" -C /src .
+
+    # 3. Uploaded media originals & app state
+    docker run --rm -v nodus-aio-data:/src:ro -v /var/backups/nodus-aio:/dst alpine \
+      tar czf "/dst/data-$TS.tar.gz" -C /src .
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    mkdir -p "$HOME/backups/nodus-aio"
+    TS=$(date +%F-%H%M)
+
+    # 1. Logical Postgres dump
+    podman exec nodus-aio-postgres pg_dump -U nodus -Fc nodus \
+      > "$HOME/backups/nodus-aio/db-$TS.dump"
+
+    # 2. Master config & TOKEN_ENC_KEY
+    podman run --rm -v nodus-aio-state:/src:ro,Z -v "$HOME/backups/nodus-aio:/dst:Z" alpine \
+      tar czf "/dst/state-$TS.tar.gz" -C /src .
+
+    # 3. Uploaded media originals & app state
+    podman run --rm -v nodus-aio-data:/src:ro,Z -v "$HOME/backups/nodus-aio:/dst:Z" alpine \
+      tar czf "/dst/data-$TS.tar.gz" -C /src .
+    ```
+  </TabItem>
+</Tabs>
+
+## Control API, Upgrades & Rollback
 
 The wizard UI talks to a local JSON API on port `8080`. All endpoints except `/api/health` and `/api/unlock` require the session cookie:
 
@@ -119,8 +269,19 @@ The wizard UI talks to a local JSON API on port `8080`. All endpoints except `/a
 | `POST /api/stack/update` | Pull configured image tags and restart if running or outdated |
 | `GET /api/logs/{role}?tail=200` | Read stdout + stderr logs for a managed role |
 
-To upgrade your sibling stack, click **Pull updates & restart** in the wizard (or `POST /api/stack/update`). If `nodus-aio-master` detects any managed container with a missing or older `nodus.aio.revision` label (for example, legacy single-image installs), `GET /api/status` sets `outdated_stack: true` and an update replaces them with the current per-role layout.
+- **Upgrading sibling roles:** Click **Pull updates & restart** in the wizard (or `POST /api/stack/update`). If `nodus-aio-master` sees any managed container with an older `nodus.aio.revision` label, `GET /api/status` sets `outdated_stack: true` and the update replaces it with the current per-role layout.
+- **Upgrading `nodus-aio-master`:** Pull the new master image and recreate the container reusing the exact same three volumes (`nodus-aio-state`, `nodus-aio-sockets`, `nodus-aio-caddy`). Recreating the master leaves running sibling containers untouched.
+- **Rollback:** Pin your previous image tag (e.g. `v0.x.y`) in the wizard's **Image tag** field and click **Pull updates & restart**. If a major schema change requires database rollback, restore `db-$TS.dump` with `pg_restore --clean --if-exists`.
 
-To update `nodus-aio-master` itself, pull the new image and recreate the master container reusing the exact same three named volumes (`nodus-aio-state`, `nodus-aio-sockets`, `nodus-aio-caddy`) — recreating the master never clears active sockets in `/var/run/app`.
+## When to Graduate to Path 2 (Multi-Role Compose / Quadlet)
 
-**Next:** [2.2 Multi-Role Production Topology →](../multi-role/)
+Move from Nodus AIO to [2.2 Multi-Role Production Topology](../multi-role/) when you hit any of these signals:
+
+- You need **more than 1 replica** of `api`, `media`, `web`, or `sync-provider`.
+- Software `ffmpeg` transcoding spikes API latency and you want to move `nodus-media` to its own host or CPU cgroup.
+- You want **Git-managed Compose or Quadlet files** instead of a wizard state volume, or you need to deploy `sync-provider`, `sync-listener`, `docs`, and `propagator` on separate subnets.
+- You want to add **Valkey** or **external managed PostgreSQL** with custom backup tooling and PITR.
+
+To migrate without losing data: stop AIO (`POST /api/stack/stop`), export `nodus-aio-postgres` via `pg_dump -Fc`, copy `nodus-aio-data` to your new media volume, carry over `TOKEN_ENC_KEY` and `federation.pem` from `nodus-aio-state`, and boot Path 2 against the restored database.
+
+**Next:** [2.2 Deployment Path 2: Multi-Role Containers →](../multi-role/)

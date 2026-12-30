@@ -1,0 +1,117 @@
+---
+title: 7.2 Developing nodus-calc
+description: Architecture of crates/calc, services/calc, and recommender/crates/calculator — Worker, Registry::standard, 15-min Maintenance, RedisBudget, and adding jobs.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-calc` is the background computation and crawling worker for the recommendation engine. Like `nodus-feed`, it pairs a thin **edition 2021** shell (`nodus-backend/crates/calc`) with the **edition 2024** engine library (`recommender/crates/calculator`). It never serves HTTP traffic and never calls `nodus-feed` directly — the Postgres `job` table is the only hand-off between them.
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/
+  - services/calc/src/
+    - main.rs (calls nodus_server_calc::run)
+  - crates/calc/src/
+    - lib.rs & run.rs (plan(), serve(), Control gRPC, 15-min maintain() loop)
+- recommender/crates/calculator/src/
+  - lib.rs (re-exports Config, Handler, JobError, Registry, Maintenance, Worker)
+  - config.rs, worker.rs, maintenance.rs
+  - handlers/
+    - `mod.rs` (`Handler`, `Compute`, `Blocking<C>`, `JobError`, `Registry::standard`)
+    - budget.rs, http.rs, token_pool.rs, account.rs
+    - sync_user/ (P0 following, favourites, bookmarks, notifications)
+    - refresh_profile/ (account graph crawl & similarity seeding)
+    - refresh_account/ (metadata & recent posts refresh)
+    - refresh_public.rs (federated public page sampling)
+    - recompute_similarity.rs & recompute_follow_through.rs
+    - retain.rs (RetentionPolicy pruning)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_calc::run::serve` bridges `DATABASE_URL` from `runtime::read()`, opens `engine_pool(..., ENGINE_SCHEMA)`, and **requires `TOKEN_ENC_KEY`** (failing immediately at boot if missing, since it must open tokens sealed by `nodus-feed`).
+
+It then configures the shared crawl budget, builds `Registry::standard(...)`, registers the optional gRPC `Control` service (`work == ""` or `"calc"`), and runs `worker.run(...)` alongside the 15-minute `Maintenance` loop:
+
+```mermaid
+flowchart TD
+  MAINT["Maintenance (15 min) or gRPC wake"]
+  JOBQ["Postgres job table (SKIP LOCKED)"]
+  WRK["Worker + Registry::standard"]
+  BUD["RedisBudget or InMemoryBudget"]
+  OUT["Derived tables (similarity, affinity)"]
+
+  MAINT -->|"enqueue"| JOBQ
+  JOBQ -->|"claim"| WRK
+  WRK --> BUD
+  WRK --> OUT
+```
+
+### Shared Crawl Budget: `RedisBudget` vs. `InMemoryBudget`
+
+| Mode | Condition | Scope |
+| --- | --- | --- |
+| `nodus_cache::RedisBudget` | `config.redis_url` is `Some(...)` | Shared per-host crawl rate limit across all `nodus-calc` replicas |
+| `nodus_cache::InMemoryBudget` | `config.redis_url` is `None` | Per-process only (logs a warning; burst `5`). Multi-replica deployments require Redis. |
+
+### `Maintenance::tick()` Cadence (`MAINTENANCE_INTERVAL = 15 min`)
+
+`Maintenance` is deliberately a **producer, not a handler** — it enqueues ordinary idempotent jobs and returns:
+
+- **Instance-wide housekeeping (priority `4`):** `recompute_follow_through` and `retain` (checked with `jobs::has_outstanding` because `NULL` subjects cannot conflict in a partial unique index).
+- **Changed users (priority `3`):** Up to `USERS_PER_TICK = 200` `recompute_similarity` jobs.
+- **Profile graph crawls (priority `3`):** Up to `PROFILES_PER_TICK = 25` `refresh_profile` jobs.
+- **Public sampling (priority `2`):** One `refresh_public` job if none is outstanding.
+- **Author status refreshes (priority `2`):** Up to `STATUS_ACCOUNTS_PER_TICK = 50` `refresh_account` jobs.
+
+### Standard Job Registry (`Registry::standard`)
+
+`Registry::standard(pool, sync, refresh, retention)` registers all seven built-in kinds:
+
+1. `refresh_profile` (`RefreshProfile`)
+2. `refresh_account` (`RefreshAccount`)
+3. `refresh_public` (`RefreshPublic`)
+4. `recompute_similarity` (`RecomputeSimilarity`)
+5. `recompute_follow_through` (`RecomputeFollowThrough`)
+6. `sync_user` (`SyncUser`)
+7. `retain` (`Retain`, configured via `RetentionPolicy { post_days, event_days }`)
+
+<Aside type="caution" title="Two Rules for Every Handler">
+  1. Return **`JobError::Permanent`** only when retrying cannot help (revoked token, deleted subject, unsupported capability, refused preference/move). Everything else returns **`JobError::Retry`**.
+  2. **Never hold a Postgres transaction across a network call.** Fetch first, then write in one short transaction so slow remote servers never trip `statement_timeout = 30s`.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+- **Async vs. CPU-bound work:** Implement `Handler` for network/DB I/O tasks and `Compute` (wrapped in `Blocking<C>`) for heavy CPU-bound loops so Tokio reactor threads are never starved. `Compute::compute` **must be idempotent** because `spawn_blocking` tasks cannot be cancelled mid-flight.
+- **gRPC control:** Accepts `TriggerRequest { work: "calc" }` (or empty string) over `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` to trigger an immediate maintenance tick.
+- **Token key symmetry:** `TOKEN_ENC_KEY` must match the exact key loaded by `nodus-feed`.
+
+## Step-by-Step Recipe: Add a New Job Kind
+
+<Steps>
+  1. **Create a new module** under `recommender/crates/calculator/src/handlers/<name>.rs` implementing either `Handler` (async I/O) or `Compute` (CPU-bound via `Blocking<Self>`).
+  2. **Classify errors accurately:** Use `unsupported_capability`, `preference_refused`, or `migration_refused` helpers for permanent refusals and `JobError::retry(Duration, reason)` for transient failures.
+  3. **Register it in `Registry::standard`** inside `recommender/crates/calculator/src/handlers/mod.rs` so workers never fail with `no handler registered`.
+  4. **Enqueue it** from `Maintenance::tick()` (`maintenance.rs`) with a bounded per-tick cap (checking `jobs::has_outstanding` for subjectless jobs), or from the triggering `nodus-feeds` handler.
+  5. **Add unit tests** in `#[cfg(test)] mod tests` at the bottom of the handler file and verify `cargo test -p nodus-calculator`.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+# Recommender workspace (edition 2024)
+cd recommender
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-calculator --all-targets -- -D warnings
+cargo test -p nodus-calculator --lib
+
+# Backend shell (edition 2021)
+cd ../nodus-backend
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-calc --all-targets -- -D warnings
+cargo run -p nodus -- calc --dry-run
+```
+
+Next: [7.3 Ranking, Similarity & Diversity Algorithms](../recommender/).

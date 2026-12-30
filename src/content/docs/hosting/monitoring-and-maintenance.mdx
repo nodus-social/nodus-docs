@@ -1,15 +1,15 @@
 ---
 title: 4.2 Health Checks, Pruning & Troubleshooting
-description: Monitor /healthz and /readyz probes, hourly nodus-prune retention and NSP log compaction, gRPC Control triggers, pg_dump backups, and a symptom-to-fix playbook.
+description: Monitor /healthz and /readyz probes, hourly nodus-prune retention and NSP log compaction, gRPC Control triggers, BlurHash verification, pg_dump backups, and a symptom-to-fix playbook.
 ---
 
-import { Aside } from "@astrojs/starlight/components";
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
 
 Once Nodus is running, day-to-day maintenance is intentionally minimal: PostgreSQL holds authoritative state, `nodus-prune` handles retention and NSP v1 event log compaction hourly, and every HTTP and worker process exposes clear liveness/readiness probes or gRPC control triggers.
 
 ## 1. HTTP Health Endpoints (`/healthz` and `/readyz`)
 
-Every HTTP backend role exposes two probe endpoints on its bind address:
+Every HTTP backend role exposes probe endpoints on its bind address:
 
 | Endpoint | Checks | Healthy | Unhealthy | Use for |
 | --- | --- | --- | --- | --- |
@@ -17,8 +17,37 @@ Every HTTP backend role exposes two probe endpoints on its bind address:
 | `GET /readyz` | Postgres responds **and** `_sqlx_migrations` has no unapplied or failed row (`INV-HOST-03`) | `200 ok` | `503 not ready` | Load balancer / **readiness** probe |
 
 <Aside type="note" title="Never wire /readyz as a restart liveness probe">
-  If PostgreSQL restarts briefly, `/readyz` returns `503` so proxies stop routing traffic to affected pods, while `/healthz` stays `200` so the orchestrator does not crash-loop healthy API containers.
+  If PostgreSQL restarts briefly, `/readyz` returns `503` so proxies stop routing traffic to affected instances, while `/healthz` stays `200` so the orchestrator does not crash-loop healthy API containers.
 </Aside>
+
+Quick fleet probe and log inspection:
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Check container health statuses
+    docker compose -f /etc/nodus/compose.yml ps
+
+    # Tail recent logs from api, media, and sync-provider
+    docker compose -f /etc/nodus/compose.yml logs --tail=80 api media sync-provider
+
+    # Probe HTTP health endpoints directly
+    curl -fsS http://127.0.0.1:3000/readyz
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Check container health statuses
+    podman compose -f /etc/nodus/compose.yml ps
+
+    # Tail recent logs from api, media, and sync-provider
+    podman compose -f /etc/nodus/compose.yml logs --tail=80 api media sync-provider
+
+    # Probe HTTP health endpoints directly (or journalctl -u nodus-api for Quadlets)
+    curl -fsS http://127.0.0.1:3000/readyz
+    ```
+  </TabItem>
+</Tabs>
 
 ## 2. Automated Retention & Compaction (`nodus-prune`)
 
@@ -37,8 +66,8 @@ Every HTTP backend role exposes two probe endpoints on its bind address:
 | Worker | Accepted `TriggerRequest.work` values | Effect |
 | --- | --- | --- |
 | `prune` | `""` or `"prune"` | Queues an immediate retention & NSP compaction pass |
-| `scan` | `""` or scanner work name | Triggers an immediate scanner sweep |
-| `calc` | `""` or maintenance work name | Triggers a recommender maintenance tick |
+| `scan` | `""` or `"scan"` | Triggers an immediate scanner sweep |
+| `calc` | `""` or `"calc"` | Triggers a recommender maintenance tick |
 | `sync-listener` | `""`, `"sync"`, or `"reconcile"` | Triggers immediate NSP catch-up or Level 1 dedup reconciliation |
 
 Example trigger using `grpcurl` against a TCP telemetry bind (replace with `-unix /run/nodus/prune.sock` for socket mode):
@@ -51,37 +80,68 @@ grpcurl -plaintext -d '{"work":"reconcile"}' 127.0.0.1:3104 \
   nodus.control.Control/Trigger
 ```
 
-## 4. Backup & Verification Routine
+## 4. Database Checks, BlurHash Verification & Backups
 
 Back up three things together — losing any one leaves a partial restore:
 
 1. **PostgreSQL database** (daily custom-format dump with retention rotation):
-   ```sh
-   pg_dump "$NODUS_DATABASE_URL" -Fc -f "/var/backups/nodus-$(date +%F).dump"
-   find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
-   ```
+   <Tabs syncKey="container-runtime">
+     <TabItem label="Docker">
+       ```sh
+       docker compose -f /etc/nodus/compose.yml exec -T postgres \
+         pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F).dump"
+       find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
+       ```
+     </TabItem>
+     <TabItem label="Podman">
+       ```sh
+       podman compose -f /etc/nodus/compose.yml exec -T postgres \
+         pg_dump -U nodus -Fc nodus > "/var/backups/nodus-$(date +%F).dump"
+       find /var/backups -name 'nodus-*.dump' -mtime +14 -delete
+       ```
+     </TabItem>
+   </Tabs>
 2. **Environment & keys:** `/etc/nodus/nodus.env` (contains `TOKEN_ENC_KEY`), `/etc/nodus/keys/federation.pem`, and `/etc/nodus/Caddyfile`.
 3. **Media originals** (`NODUS_MEDIA_DIR`). Compressed variants can be regenerated from originals, so backing up originals first saves substantial storage.
 
-Test restoring a dump periodically into a disposable database to confirm your backups are readable (`pg_restore --list nodus-YYYY-MM-DD.dump | head`).
+### Verify Migrations & BlurHash Coverage
+
+After running upgrades or a [BlurHash recompute pass](../operations/#4-recomputing-all-blurhashes-maintenance-backfill), check `_sqlx_migrations` and count any remaining image/video rows missing `blurhash`, `width`, or `height`:
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker compose -f /etc/nodus/compose.yml exec -T postgres psql -U nodus -d nodus -c \
+      "SELECT COUNT(*) AS missing_preview FROM media WHERE quarantine_state <> 'quarantined' AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') AND (blurhash IS NULL OR width IS NULL OR height IS NULL);"
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman compose -f /etc/nodus/compose.yml exec -T postgres psql -U nodus -d nodus -c \
+      "SELECT COUNT(*) AS missing_preview FROM media WHERE quarantine_state <> 'quarantined' AND (content_type LIKE 'image/%' OR content_type LIKE 'video/%') AND (blurhash IS NULL OR width IS NULL OR height IS NULL);"
+    ```
+  </TabItem>
+</Tabs>
+
+A small residual count of unreachable remote media rows is normal (for example, deleted remote posts or paused domains). Local uploads should reach `0` after recomputation.
 
 ## 5. Symptom-to-Fix Troubleshooting Playbook
 
 | Symptom | Likely Cause | Fix |
 | --- | --- | --- |
 | `GET /readyz` returns `503 not ready` | Postgres unreachable or `_sqlx_migrations` has an unapplied/failed row | Check `NODUS_DATABASE_URL`, verify Postgres health, and run `--migrate-only`. Inspect `_sqlx_migrations` via `psql`. |
-| Streaming hangs or disconnects after 60 s | Reverse proxy buffering or short read timeout | Confirm `flush_interval -1` and `read_timeout 0` on `/api/v1/streaming*`, `/api/v1/remote_timelines/*`, and `/federation/sync/v1/*`. |
-| Remote peers fail HTTP Signature checks | System clock drift or wrong/missing `NODUS_FEDERATION_KEY_PATH` | Verify NTP sync (`timedatectl status`), check key file permissions (`0600`, uid `10001`), and confirm `NODUS_BASE_URL` matches the public URL. |
+| Streaming hangs or disconnects after 60 s | Reverse proxy buffering or short read timeout | Confirm `flush_interval -1` and `read_timeout 0` on `/api/v1/streaming*`, `/api/v1/stream/topics`, and `/federation/sync/v1/*`. |
+| Remote peers fail HTTP Signature checks | System clock drift or wrong/missing `NODUS_FEDERATION_KEY_PATH` | Verify NTP sync (`timedatectl status`), check key file permissions (`0600`, UID `10001`), and confirm `NODUS_BASE_URL` matches the public URL. |
 | All visitors share one rate-limit bucket / `429` | Missing or wrong `NODUS_TRUSTED_PROXIES` or `NODUS_INTERNAL_SOURCES` | Add Caddy's exact IP/CIDR to `NODUS_TRUSTED_PROXIES` and SSR host CIDR to `NODUS_INTERNAL_SOURCES` on every `api` replica. |
 | `feed` returns `503 sync_disabled` | `TOKEN_ENC_KEY` missing or invalid | Generate with `openssl rand -base64 32` (**no `NODUS_` prefix**) and persist in both `feed` and `calc`. |
 | Video uploads fail or stall | Missing `ffmpeg`/`ffprobe` or `libvpx` encoder | Run `ffmpeg -encoders \| grep libvpx` on the media host; keep `NODUS_MEDIA_VIDEO_CODEC=vp8` on CPU-only hosts. |
 | NSP peer receives `403` on full sync | `NODUS_SYNC_FULL_POLICY=allowlist` without peer domain | Add the approved peer domain (lowercase, comma-separated) to `NODUS_SYNC_FULL_ALLOWLIST` and restart `sync-provider`. |
 | NSP peer receives `410 cursor_expired` | Peer fell behind more than `NODUS_SYNC_EVENT_RETENTION_SECS` (7 days) | Expected behavior — the peer should re-bootstrap via `/snapshot` from the new `log_floor_seq`. |
 | Startup fails naming `NODUS_REQUIRE_EMAIL_CONFIRMATION` | Confirmation enabled without `NODUS_SMTP_HOST` | Configure `NODUS_SMTP_HOST` + `NODUS_SMTP_FROM` first, verify mail delivery, then enable confirmation. |
-| Disk `/` reaches 95%+ on backend host | Unpruned Docker image layers or unpacked `nodus-web` tarball | Run `docker image prune -f`; never extract `nodus-web` onto a tight backend `/`. |
+| Disk `/` reaches 95%+ on backend host | Unpruned container image layers or unpacked `nodus-web` tarball | Run `docker image prune -f` or `podman image prune -f`; never extract `nodus-web` onto a tight backend `/`. |
 
-## Continue to Book 3
+## Continue to Chapter 5
 
-Now that your Nodus instance is deployed, secured, and monitored, dive into the wire protocols and federation invariants behind it:
+Now that you know how to deploy, upgrade, and monitor the fleet as a whole, explore the **service-by-service operations and distribution guide** for each of the 11 Nodus roles:
 
-**[Continue to Book 3: Protocols & Federation →](../../protocols/)**
+**Next:** [5.1 Service Distribution Matrix & Topology Patterns →](../services-overview/)

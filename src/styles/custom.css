@@ -1,4 +1,6 @@
 :root {
+  --sl-content-width: 64rem;
+  --sl-sidebar-width: 17.5rem;
   --sl-color-accent-low: #172542;
   --sl-color-accent: #7db4ff;
   --sl-color-accent-high: #cce0ff;

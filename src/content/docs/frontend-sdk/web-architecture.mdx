@@ -94,6 +94,14 @@ Two subtle Leptos invariants keep `nodus-web` crash-free across rapid navigation
 1. **Always guard post-`await` signal writes with `Alive`:** writing to a disposed signal after a user navigates away panics inside `reactive_graph` and poisons `js-sys`'s task executor. Wrap post-`await` writes in `alive.if_alive(|| set_x.set(..))`.
 2. **Hoist app-lifetime thread-locals into `boot.rs`:** initializing an `Owner::new_root` lazily mid-render detaches the rest of the component tree from the App owner, causing `provide_context` lookups to vanish. Call `install()` before the first mount.
 
+## Bounded-Memory Live Subscriptions & Backfill Polling
+
+To keep browser memory and network usage flat during long sessions over multiplexed live sync (`nodus.client_sync.v1`, see [1.2 Canonical Nodus HTTP, SSE & WS APIs](../provided-apis/)):
+
+- **Mount/unmount scoping:** Route views send `subscribe` when mounted and `unsubscribe` on cleanup so only active timelines, threads, and profiles stay subscribed over the shared socket.
+- **Reconnect resume:** After a dropped connection, the client sends `hello` with its last seen cursor and applies incremental `event` frames — falling back to targeted refetches only on a `resync` notice.
+- **Capped backfill polling backoff:** When a cold thread or profile returns `x-nodus-backfill: pending`, background polling backs off with a strict cap and **stops immediately** as soon as new items arrive or a `backfill.done` event fires.
+
 ## SSR Session & Reverse Proxy Configuration
 
 In production (CT 100), `nodus-ssr.service` executes `/usr/local/bin/nodus-server` (`root:root 0755`) and serves static hashed assets from `/srv/nodus/` (`caddy:caddy`):

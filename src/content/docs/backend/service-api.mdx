@@ -1,0 +1,116 @@
+---
+title: 3.1 Developing nodus-api
+description: Crate layout, Axum router assembly, background tasks, NSP event emission, OpenAPI reporting, and how to add and test endpoints in nodus-api.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-api` is the instance's public HTTP, SSE, and federation edge. It serves Mastodon v1/v2 compatibility endpoints, Misskey RPC/MiAuth routes, ActivityPub documents, Nodus's canonical client API, and the built-in OAuth 2.1 / OIDC authentication surface — all from one Axum router backed by `nodus-server-store`.
+
+## Crate & Module Map
+
+The binary crate (`services/api`) is a thin wrapper that starts `nodus_server_proto::spawn_docs_reporter` and delegates straight into `nodus_server_api::run`. That keeps the standalone container and `nodus api` in the umbrella binary identical.
+
+<FileTree>
+- nodus-backend/
+  - services/api/src/
+    - main.rs (spawns OpenAPI docs reporter, calls nodus_server_api::run)
+  - crates/api/
+    - build.rs (extracts .route(...) table into openapi_routes.rs)
+    - src/
+      - lib.rs (router() and root_router() assembly)
+      - run.rs (plan(), run(), serve(), invalidation sink, background loops)
+      - state.rs (AppState, InstanceConfig, FederationKey)
+      - auth.rs (bearer token auth, scopes, Peer IP extraction)
+      - mastodon.rs (healthz, readyz, instance v1/v2, core timelines)
+      - misskey.rs (Misskey RPC surface) & miauth.rs (MiAuth flow)
+      - nodus.rs (capabilities, batch, sync root/diff, remote-timeline, presence)
+      - meta.rs (75 canonical feature flags matching nodus-protocol)
+      - activitypub.rs & nodeinfo.rs (WebFinger, actors, inbox/outbox, NodeInfo)
+      - authorized_fetch.rs (secure-mode HTTP Signature middleware)
+      - accounts.rs, statuses.rs, reactions.rs, groups.rs, libraries.rs
+      - admin/ (accounts, blocklist, media, moderation_rules, reports, scanners, topology)
+      - backfill/ (actor, graph, boosts, misskey, outbox, thread)
+      - streaming.rs (GET /api/v1/streaming SSE) & remote_stream.rs (shared Misskey WS)
+      - media.rs (uploads & variants) & media_preview.rs (background blurhash/dims)
+      - sync_emit.rs (public-only NSP v1 event emission into sync_event)
+      - openapi.rs (GET /api/openapi.json & BUILD_VERSION / BUILD_SHA)
+      - ratelimit/, remote_budget/, abuse.rs, token_bucket/
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_api::run` initializes telemetry, reads `runtime::Config`, opens the `PgPool` via `runtime::prepare`, and fails fast if `NODUS_REQUIRE_EMAIL_CONFIRMATION` is enabled without SMTP credentials (`missing_mail_sender`). Before binding the HTTP listener, `serve()` spawns the in-process background tasks that share the API's pool and signing keys:
+
+- `nodus_auth::outbox::run` (when SMTP is configured)
+- `crate::webpush::run` (when VAPID keys are configured; otherwise Web Push endpoints return `501`)
+- `crate::home::spawn_subscriber` (when `NODUS_VALKEY_URL` is configured)
+- `crate::schedules::run`, `crate::media_preview::run`, `crate::admin::blocklist::run`, and `crate::outbox::run`
+
+```mermaid
+flowchart TD
+  REQ["HTTP / SSE Request"]
+  AUTH["authorized_fetch + abuse + ratelimit"]
+  RTR["root_router (API + AP + nodus-auth)"]
+  STORE["crates/store (PgPool)"]
+  EMIT["sync_emit.rs + live bus"]
+  BG["outbox / schedules / media_preview"]
+
+  REQ --> AUTH
+  AUTH --> RTR
+  RTR --> STORE
+  RTR --> EMIT
+  STORE --> BG
+```
+
+### Key Subsystems Inside `crates/api`
+
+| Module | Responsibility |
+| --- | --- |
+| `sync_emit.rs` | Best-effort emission into `sync_event` (`emit_status_upsert`, `emit_status_delete`, `emit_profile_upsert`, `emit_interactions_update`). Strictly skips any status where `row.visibility != "public"`. |
+| `openapi.rs` | Serves compile-time extracted `GET /api/openapi.json` (filterable by `?layer=nodus\|streaming\|mastodon\|misskey\|activitypub`) and exports `spec_json(&domain)` pushed by `spawn_docs_reporter` in `services/api/src/main.rs`. |
+| `streaming.rs` | `GET /api/v1/streaming?stream=user\|user:notification\|user:home` SSE backed by `nodus_server_store::live`, re-checking `verify_token` on every keepalive tick (`NODUS_STREAM_KEEPALIVE_SECS`, default `15`). |
+| `remote_stream.rs` | Shares at most one outbound `wss://{host}/streaming` per remote Misskey host across all viewers, ingesting public notes and forwarding `delete` events. |
+| `media_preview.rs` | Background enrichment for remote images/videos missing `blurhash`, `width`, or `height` (capped at `8 MiB` / `24 MiB`, concurrency `3`, respects `pauses::in_force`). |
+| `federated_media.rs` | Content-addressed ingestion of remote attachments, avatars, banners, custom emojis, role icons, avatar decorations, and link previews into local `<NODUS_MEDIA_DIR>/<sha256>` + `federated_media_source` / `media_reference` tracking. |
+| `client_sync.rs` | Multiplexed WebSocket protocol `nodus.client_sync.v1` at `GET /api/v1/sync/ws` (`hello`, `subscribe`, `unsubscribe`, `ping`/`pong`, `welcome`, `event`, `resync`, `backfill.done`) with bounded resume ring buffer and shared `remote_stream` multiplexing. |
+
+## Storage, IPC & Cross-Service Contracts
+
+- **Single SQL seam:** Handlers call typed functions on `nodus_server_store` (`state.store().pool()`). Never add raw SQL queries directly inside `crates/api/src/`.
+- **Optional Valkey acceleration:** Setting `NODUS_VALKEY_URL` enables `HomeShards` fan-out and `ValkeyInvalidator` publishing on `NODUS_VALKEY_CHANNEL` (default `nodus:invalidate`). When unset, home timelines fall back cleanly to SQL.
+- **gRPC OpenAPI registration:** `services/api/src/main.rs` calls `nodus_server_proto::spawn_docs_reporter("nodus-api", ...)`. When `NODUS_DOCS_GRPC_URL` is set, it renews its lease every `60s` (`ttl_secs = 120`); when unset, it is a silent no-op.
+- **Capability lockstep:** `meta::FEATURES` in `crates/api/src/meta.rs` must match `nodus_protocol::Feature::ALL` identically (`75` feature names).
+
+## Step-by-Step Recipe: Add a New Endpoint
+
+<Steps>
+  1. **Add any new store query in `crates/store/src/`** (not in `crates/api`). Keep SQL parameterized and scoped to `crates/store`.
+  2. **Create or edit the handler module in `crates/api/src/`** using **Rust edition 2021** syntax (nested `if let`, no `let` chains). Authenticate with `auth: Auth`, check scopes with `auth.require_scope(...)`, and return `ApiResult<Json<Dto>>`.
+  3. **Emit live & NSP events on public mutations:** Call `nodus_server_store::live` for client streams and `crate::sync_emit::*` only for public entities.
+  4. **Register the route in `crates/api/src/lib.rs`** (`router()` or a merged submodule `router()`). `build.rs` picks up `.route(...)` registrations automatically for `GET /api/openapi.json` and `nodus-docs`.
+  5. **Place `#[cfg(test)] mod tests` at the bottom** of the file and add routing/auth assertions using `Store::connect_lazy` so unit tests run without a live database.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+<Aside type="caution" title="Never Omit --lib on nodus-server-api">
+  Running `cargo test -p nodus-server-api` without `--lib` executes integration tests that require a live PostgreSQL instance. Always pass `--lib` for unit tests.
+</Aside>
+
+```sh
+# Format and strict clippy across the backend workspace (edition 2021)
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-api --lib -- -D warnings
+
+# Run targeted unit tests (no Postgres required)
+cargo test -p nodus-server-api --lib reactions::
+cargo test -p nodus-server-api --lib media_preview::
+
+# Run standalone or via the umbrella binary
+cargo run -p nodus-api
+cargo run -p nodus -- api --dry-run
+```
+
+Next: [3.2 Developing nodus-media](../service-media/).

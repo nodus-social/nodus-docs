@@ -15,7 +15,7 @@ export default defineConfig({
     starlight({
       title: "Nodus Documentation",
       description:
-        "Complete five-book handbook for Nodus: overview & comparisons, server hosting, ActivityPub -> Nodus Sync -> Misskey/Mastodon protocols, backend engineering, and frontend/API/SDK docs.",
+        "Complete five-book handbook for Nodus: overview & comparisons, server hosting (Docker & Podman + per-service distribution), ActivityPub -> Nodus Sync -> Misskey/Mastodon protocols, per-service backend engineering, and frontend/API/SDK docs.",
       customCss: ["./src/styles/custom.css"],
       social: [
         {
@@ -82,12 +82,18 @@ export default defineConfig({
                 ],
               },
               {
-                label: "Chapter 2: Installation Paths",
+                label: "Chapter 2: Deployment Paths (Docker & Podman)",
                 items: [
-                  { label: "2.1 Quick Start with Nodus AIO", slug: "hosting/aio-quickstart" },
-                  { label: "2.2 Multi-Role Production Topology", slug: "hosting/multi-role" },
                   {
-                    label: "2.3 Umbrella Binary & Systemd",
+                    label: "2.1 Deployment Path 1: Nodus AIO",
+                    slug: "hosting/aio-quickstart",
+                  },
+                  {
+                    label: "2.2 Deployment Path 2: Multi-Role Containers",
+                    slug: "hosting/multi-role",
+                  },
+                  {
+                    label: "2.3 Deployment Path 3: Umbrella Binary & Systemd",
                     slug: "hosting/umbrella-and-systemd",
                   },
                 ],
@@ -113,6 +119,59 @@ export default defineConfig({
                   {
                     label: "4.2 Health Checks, Pruning & Troubleshooting",
                     slug: "hosting/monitoring-and-maintenance",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 5: Service-by-Service Operations & Distribution",
+                items: [
+                  {
+                    label: "5.1 Service Distribution Matrix & Topologies",
+                    slug: "hosting/services-overview",
+                  },
+                  {
+                    label: "5.2 Edge & Core HTTP Services",
+                    items: [
+                      { label: "5.2.1 nodus-api", slug: "hosting/service-api" },
+                      { label: "5.2.2 nodus-media", slug: "hosting/service-media" },
+                      { label: "5.2.3 nodus-web", slug: "hosting/service-web" },
+                    ],
+                  },
+                  {
+                    label: "5.3 Background & Maintenance Workers",
+                    items: [
+                      { label: "5.3.1 nodus-prune", slug: "hosting/service-prune" },
+                      { label: "5.3.2 nodus-scan", slug: "hosting/service-scan" },
+                    ],
+                  },
+                  {
+                    label: "5.4 Real-Time & Operational Services",
+                    items: [
+                      { label: "5.4.1 nodus-propagator", slug: "hosting/service-propagator" },
+                      { label: "5.4.2 nodus-docs", slug: "hosting/service-docs" },
+                    ],
+                  },
+                  {
+                    label: "5.5 Nodus Sync Protocol v1 Services",
+                    items: [
+                      {
+                        label: "5.5.1 nodus-sync-provider",
+                        slug: "hosting/service-sync-provider",
+                      },
+                      {
+                        label: "5.5.2 nodus-sync-listener",
+                        slug: "hosting/service-sync-listener",
+                      },
+                    ],
+                  },
+                  {
+                    label: "5.6 Recommendation Services",
+                    items: [
+                      {
+                        label: "5.6.1 nodus-feed & nodus-calc",
+                        slug: "hosting/service-recommender",
+                      },
+                    ],
                   },
                 ],
               },
@@ -250,27 +309,58 @@ export default defineConfig({
                 ],
               },
               {
-                label: "Chapter 3: Core Subsystems",
+                label: "Chapter 3: Core HTTP Services (api & media)",
                 items: [
+                  { label: "3.1 Developing nodus-api", slug: "backend/service-api" },
+                  { label: "3.2 Developing nodus-media", slug: "backend/service-media" },
                   {
-                    label: "3.1 Sync Provider, Sync Listener & Contract Tests",
-                    slug: "backend/services",
-                  },
-                  {
-                    label: "3.2 Backfill Workers, Media Pipeline & Translation",
+                    label: "3.3 Backfill, Media Proxy, BlurHash & Translation",
                     slug: "backend/federation-media",
                   },
                   {
-                    label: "3.3 OAuth 2.1, Custom OIDC, Invites & Session Security",
+                    label: "3.4 Auth, OIDC, Invites & Session Security",
                     slug: "backend/auth-and-security",
                   },
                 ],
               },
               {
-                label: "Chapter 4: Recommendation Engine",
+                label: "Chapter 4: Background Workers (scan & prune)",
+                items: [
+                  { label: "4.1 Developing nodus-scan", slug: "backend/service-scan" },
+                  { label: "4.2 Developing nodus-prune", slug: "backend/service-prune" },
+                ],
+              },
+              {
+                label: "Chapter 5: Real-Time & Operational Services",
+                items: [
+                  { label: "5.1 Developing nodus-propagator", slug: "backend/service-propagator" },
+                  { label: "5.2 Developing nodus-docs", slug: "backend/service-docs" },
+                ],
+              },
+              {
+                label: "Chapter 6: Nodus Sync Protocol Services",
                 items: [
                   {
-                    label: "4.1 nodus-recommender: Similarity, Ranking & Diversity",
+                    label: "6.1 Developing nodus-sync-provider",
+                    slug: "backend/service-sync-provider",
+                  },
+                  {
+                    label: "6.2 Developing nodus-sync-listener",
+                    slug: "backend/service-sync-listener",
+                  },
+                  {
+                    label: "6.3 Shared sync-protocol Crate & Contract Tests",
+                    slug: "backend/services",
+                  },
+                ],
+              },
+              {
+                label: "Chapter 7: Recommendation Services (feed & calc)",
+                items: [
+                  { label: "7.1 Developing nodus-feed", slug: "backend/service-feed" },
+                  { label: "7.2 Developing nodus-calc", slug: "backend/service-calc" },
+                  {
+                    label: "7.3 Ranking, Similarity & Diversity Algorithms",
                     slug: "backend/recommender",
                   },
                 ],

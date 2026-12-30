@@ -1,5 +1,5 @@
 ---
-title: 3.3 OAuth 2.1, Custom OIDC, Invites & Session Security
+title: "3.4 Auth, OIDC, Invites & Session Security"
 description: Built-in OAuth 2.1 with real revocation, custom OIDC IdPs, invites and approvals, NODUS_TRUSTED_PROXIES IP extraction, and session IP profiling.
 ---
 
@@ -91,4 +91,4 @@ When a sign-in is flagged `suspicious = true` and `verified_at IS NULL`, it rema
 - During the 24-hour window, an unverified suspicious session is **blocked from revoking established sessions or app authorizations**, stopping a hijacked password-only login from locking out the real owner.
 - Completing the sign-in with 2FA (`used_2fa = true`) skips quarantine while still sending the anomaly notification so the owner stays informed.
 
-Next: [4.1 nodus-recommender: Similarity, Ranking & Diversity](../recommender/).
+Next: [4.1 Developing nodus-scan](../service-scan/).

@@ -1,0 +1,102 @@
+---
+title: 7.1 Developing nodus-feed
+description: How crates/feed and services/feed bridge the edition-2021 backend shell to recommender/crates/feeds (edition 2024), ENGINE_SCHEMA, and TokenSealer.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-feed` is the read-heavy, stateless HTTP surface of the recommendation engine. It bridges two distinct Rust workspaces: the thin deployment shell in `nodus-backend` (**edition 2021**) and the actual routing, ranking, and OAuth token-sealing logic in `recommender/crates/feeds` (**edition 2024**).
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/
+  - services/feed/src/
+    - main.rs (calls nodus_server_feed::run)
+  - crates/feed/src/
+    - lib.rs (plan(), run(), serve(), token_enc_key(), calls nodus_feeds::mount)
+- recommender/crates/feeds/src/
+  - lib.rs (SCHEMA = ENGINE_SCHEMA, in_process(), prepare(), mount())
+  - config.rs, cursor.rs, error.rs, host.rs
+  - auth/ (credentials.rs, headers.rs, mod.rs)
+  - state/ (app.rs, identity.rs, shared.rs)
+  - og/ (mod.rs, render.rs, unfurl.rs)
+  - routes/
+    - mod.rs (router() vs core_router(), CORS layer)
+    - meta.rs, health.rs, share.rs
+    - feed/ (mod.rs, page.rs, params.rs, posts.rs, ranking.rs, refresh.rs, response.rs)
+    - browse.rs, events.rs, feedback.rs, undo.rs
+    - sync/ (mod.rs, oauth.rs)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_feed::serve` loads `runtime::Config`, handles `--migrate-only` via `nodus_feeds::prepare`, decodes `TOKEN_ENC_KEY` into an optional `TokenSealer`, and calls `nodus_feeds::mount(...)` before passing the resulting Axum router to `nodus_server_transport::serve_http`.
+
+```mermaid
+flowchart LR
+  CLI["Client / nodus-web"]
+  SHELL["crates/feed (ed 2021 shell)"]
+  MOUNT["nodus_feeds::mount (ed 2024)"]
+  ROUTES["core_router + CORS + TraceLayer"]
+  DB["Postgres (ENGINE_SCHEMA, public)"]
+
+  CLI --> SHELL
+  SHELL --> MOUNT
+  MOUNT --> ROUTES
+  ROUTES --> DB
+```
+
+### The Edition 2024 vs. Edition 2021 Boundary
+
+<Aside type="caution" title="Two Workspaces, Two Rust Editions">
+  `nodus-backend/crates/feed` is **edition 2021** (no `let` chains, nested `if let` only), whereas `recommender/crates/feeds` is **edition 2024**. Keep all route handlers, ranking logic, and token-sealing tests inside `recommender/crates/feeds`; keep `nodus-backend/crates/feed` strictly limited to config loading, logging, telemetry, and listener binding.
+</Aside>
+
+### `ENGINE_SCHEMA` & `TokenSealer` (`TOKEN_ENC_KEY`)
+
+- **Schema search path (`prepare`):** Calls `nodus_store::engine_pool(database_url, max_connections, ENGINE_SCHEMA)` so every connection resolves unqualified table names inside the recommender's schema first and `public` second. That prevents `nodus-feeds`'s `account` and `status` mirrors from colliding with `nodus-backend`'s tables.
+- **`core_router` vs. `router`:** `nodus_feeds::mount` returns `core_router(...)` (omitting `/healthz` and `/readyz` so an embedding host process owns process-wide health probes). Standalone `nodus-feeds` uses `router(...)`.
+- **`TOKEN_ENC_KEY` behavior:**
+  - **Missing:** Logs a warning and passes `None`; `/api/v1/meta` still advertises `sync_token`, while `POST /api/v1/sync/authorize` answers `503 sync_disabled`.
+  - **Present but invalid Base64/key length:** Fails fast at startup with an explicit error so a mistyped key never runs silently.
+
+## Storage, IPC & Cross-Service Contracts
+
+| Route Group (`routes/mod.rs`) | Endpoints |
+| --- | --- |
+| Discovery & Share | `GET /api/v1/meta` *(3 names only — never proxy `/api/v1/meta` here at ingress!)*, `GET /s/{instance}/{status}` |
+| Feeds | `GET /api/v1/feed/accounts`, `GET /api/v1/feed/posts`, `POST /api/v1/feed/{feed_id}/refresh` |
+| Browse & Telemetry | `POST /api/v1/browse`, `POST /api/v1/events` |
+| Feedback | `POST /api/v1/feedback/not-interested`, `DELETE /api/v1/feedback/{item_id}` |
+| Sync & Identity | `GET\|DELETE /api/v1/me`, `POST /api/v1/sync/authorize`, `GET /api/v1/sync/callback`, `PUT\|DELETE /api/v1/sync/token` |
+
+- **CORS (`cors()`):** Credentials are deliberately **disabled** (bearer token auth only). Allowed headers are `authorization`, `content-type`, `x-contract-version`, `x-instance-host`, and `x-request-id`.
+- **Database contract:** Read-only against `user_similarity`, `account_affinity`, and `model_version` (`statement_timeout = 1s`); writes only user-facing rows (`recommendation_item`, `interaction_event`, `app_user`) and enqueues jobs for `nodus-calc`.
+
+## Step-by-Step Recipe: Add a New Feed Route
+
+<Steps>
+  1. **Create or edit the handler under `recommender/crates/feeds/src/routes/`** (edition 2024). Keep per-request work bounded to indexed reads + O(500) arithmetic in `nodus-core`.
+  2. **Register the route inside `table()` in `recommender/crates/feeds/src/routes/mod.rs`** — never outside `dressed()` — so it automatically inherits CORS and tracing layers.
+  3. **Respect `TokenSealer` optionality** if the route touches credentials: return `503 sync_disabled` when `state.config.token_enc_key.is_none()`.
+  4. **Check `nodus-backend/crates/feed` only if new env config is required** (keeping edition 2021 syntax).
+  5. **Add unit tests** at the bottom of the module (or sibling `tests.rs`) covering both enabled and missing `TokenSealer` states.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+# Recommender workspace (edition 2024)
+cd recommender
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-feeds --all-targets -- -D warnings
+cargo test -p nodus-feeds --lib
+
+# Backend shell (edition 2021)
+cd ../nodus-backend
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-feed --all-targets -- -D warnings
+cargo run -p nodus -- feed --dry-run
+```
+
+Next: [7.2 Developing nodus-calc](../service-calc/).

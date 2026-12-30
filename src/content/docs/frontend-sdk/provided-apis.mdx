@@ -163,6 +163,22 @@ flowchart LR
   `GET /api/v1/nodus/events` returns **`410 Gone`** with a pointer to `/api/v1/streaming`. New and existing clients should always subscribe to `/api/v1/streaming`.
 </Aside>
 
+## Zero-Origin Federated Media (`/media/{id}`)
+
+To guarantee that browsers fetch **all** media exclusively from the user's homeserver origin (avoiding IP leaks, cross-origin tracking, and inconsistent hotlink errors), Nodus **federates and references** remote media instead of relaying it through a pass-through proxy:
+
+- Remote attachments, avatars, banners, custom emojis, role icons, avatar decorations, and link-preview card images are ingested into content-addressed local `media_attachment` storage (`0098_federated_media_refs.sql`) and served from `/media/{id}` (and `/media/{id}/{layer}`).
+- Posts and reactions using custom emojis record live usage rows in `media_reference` so referenced emoji media stays protected from `nodus-prune` until the last live referencing post is deleted.
+- Outgoing DTOs emit only local `/media/...` URLs (never raw external origin URLs).
+
+## Multiplexed Client Sync: `GET /api/v1/sync/ws` (`nodus.client_sync.v1`)
+
+Alongside Mastodon-compatible SSE (`/api/v1/streaming`), Nodus exposes a single multiplexed WebSocket endpoint **`GET /api/v1/sync/ws`** (`nodus.client_sync.v1`) that works across HTTP/1.1, HTTP/2, and HTTP/3:
+
+- **Client → Server messages:** `hello`, `subscribe`, `unsubscribe`, `ping`, and `pong`.
+- **Server → Client messages:** `welcome`, `subscribed`, `unsubscribed`, `event`, `resync`, `ping`, `pong`, and `error`.
+- **Multiplexed topics over one socket:** `home`, `notifications`, `account:<id>`, `thread:<id>` (including **`backfill.done`** signals), and `remote_timeline:<host>:<channel>` (reusing `remote_stream.rs` upstream sockets) — eliminating per-view connection limits and supporting graceful dead-connection drop & bounded session resume.
+
 ---
 
 **Next:** [1.3 Mastodon & Misskey Compatibility and OpenAPI →](../compat-and-openapi/)

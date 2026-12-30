@@ -1,0 +1,115 @@
+---
+title: 4.1 Developing nodus-scan
+description: How crates/scan and services/scan discover unqueued content, call headless HTTP scanners, evaluate instance rules, and apply verdicts with moderator flags.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-scan` is Nodus's asynchronous content-scanning worker. It separates **signal detection** (headless external HTTP services that return labels and confidence scores) from **policy** (instance-owned rules stored in PostgreSQL), so swapping or upgrading a model never requires rewriting moderation logic.
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/
+  - services/scan/src/
+    - main.rs (calls nodus_server_scan::run)
+  - crates/scan/src/
+    - lib.rs (CONTRACT = 1, Request, Signal, Response, Severity, Transport)
+    - run.rs (plan(), run(), Control gRPC Worker)
+    - sweep.rs (spawn(), discover(), examine(), verdict(), act())
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_scan::run` initializes telemetry, reads `runtime::Config`, opens the `PgPool`, and starts two cooperating pieces:
+
+- **`Control` gRPC `Worker` (`run.rs`):** Implements `nodus.control.Control::trigger`. Accepts `work == ""` or `work == "scan"` and calls `self.wake.notify_one()` to run a sweep immediately. Bound only when `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` is configured.
+- **`sweep::spawn` (`sweep.rs`):** Runs on a **`TICK = 5s`** loop (or immediately when woken). Every pass runs two stages:
+  1. **Discovery (`discover`):** Queues up to `DISCOVERY = 32` unqueued text statuses (stripped of HTML while keeping `spoiler_text`, capped at `MAX_TEXT = 8 KiB`) and up to `32` unqueued `image`/`video` media rows pointing at `{base_url}/media/{id}`.
+  2. **Execution (`scanners::claim`):** Leases up to `BATCH = 8` pending scans with `LEASE_SECONDS = 120s`, calls each scanner's HTTP endpoint with `timeout_ms` clamped to `100..=60_000 ms`, records results, and applies verdicts.
+
+```mermaid
+flowchart TD
+  TICK["5s Tick or gRPC Control wake"]
+  DISC["discover(): queue unqueued statuses & media"]
+  CLAIM["scanners::claim(BATCH=8, LEASE=120s)"]
+  HTTP["POST <endpoint>/v1/scan (contract=1)"]
+  VERD["verdict(): match rules, strictest wins"]
+  ACT["act(): Sensitive / Block + raise_flag"]
+
+  TICK --> DISC
+  DISC --> CLAIM
+  CLAIM --> HTTP
+  HTTP --> VERD
+  VERD --> ACT
+```
+
+### Headless Scanner Wire Contract (`CONTRACT = 1`)
+
+External scanners expose two small JSON endpoints documented in `crates/scan/src/lib.rs`:
+
+```text
+GET  <endpoint>/v1/manifest
+200  {"contract":1,"name":"nsfw-1","version":"1.2.0","kind":"image",
+      "labels":[{"name":"nsfw","description":"adult imagery","severity":"sensitive"}],
+      "models":["mobilenet_v2"],"config":{}}
+
+POST <endpoint>/v1/scan   Authorization: Bearer <secret>   (when configured)
+{"contract":1,"id":"...","kind":"image","url":"...","text":null,"mime":"image/png",
+ "alt":"...","metadata":{}}
+
+200  {"labels":[{"name":"nsfw","score":0.93},{"name":"is-art","score":0.71}],"detail":{}}
+```
+
+- Bare string labels (e.g. `"csam"`) decode as `Signal::Bare` with score `1.0`.
+- Responses are capped at `MAX_ANSWER_BYTES = 64 KiB`.
+- Non-2xx responses are recorded as scan failures via `scanners::fail` rather than silently succeeding.
+
+### Rule Evaluation & Verdict Application
+
+| `Severity` | Action in `act()` | Moderator Flag? |
+| --- | --- | --- |
+| `Ignore` | No action (unruled labels and below-threshold scores land here) | No |
+| `Flag` | Leaves status visible | Yes (`scanners::raise_flag`) |
+| `Sensitive` | Calls `statuses::mark_sensitive(pool, status_id)` | Yes |
+| `Block` | Calls `statuses::delete_owned(pool, status_id, account_id)` | Yes |
+
+<Aside type="note" title="No Silent Removals">
+  Every severity strictly above `Ignore` creates a moderator flag via `scanners::raise_flag`, recording the matched labels, highest score, and opaque scanner `detail` so authors and moderators can always inspect why a decision happened.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+- **Database tables (via `nodus_server_store::scanners`):** Scanner definitions, per-label rules, scan queue rows with lease deadlines, and raised moderation flags all live in Postgres.
+- **Admin management:** Operators register scanners and adjust thresholds through `crates/api/src/admin/scanners.rs` without restarting `nodus-scan`.
+- **gRPC control:** Accepts `TriggerRequest { work: "scan" }` over `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND`.
+- **Media URL construction:** `media_url(base_url, id)` builds `{base_url}/media/{id}`, so `nodus-scan` must be able to reach the public or internal media ingress.
+
+## Step-by-Step Recipe: Add a New Scanner Adapter
+
+Because `nodus-scan` is scanner-agnostic, adding a classifier, hash matcher, or OCR filter rarely requires touching Rust code:
+
+<Steps>
+  1. **Implement a small HTTP service** (in any language) serving `GET /v1/manifest` and `POST /v1/scan` for `contract: 1`.
+  2. **Return calibrated `Signal` entries** (`{"name": "label", "score": 0.91}` or bare `"label"` for exact hash hits). Keep response bodies under `64 KiB` and return non-2xx on internal errors.
+  3. **Register the endpoint & secret** in the admin scanner API (`crates/api/src/admin/scanners.rs`).
+  4. **Create instance rules** mapping each label name (case-insensitive) to a `threshold` and `severity` (`flag`, `sensitive`, or `block`).
+  5. **If adding a new content `kind`** (beyond `text`, `image`, `video`), add a discovery branch in `discover()` (`crates/scan/src/sweep.rs`), extend `scanners::unqueued_*` in `crates/store`, and add unit tests in `sweep.rs`'s `#[cfg(test)] mod tests`.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-scan --all-targets -- -D warnings
+
+# Unit tests (verdict rules, case matching, HTML stripping)
+cargo test -p nodus-server-scan --lib
+
+# Dry-run or run standalone
+cargo run -p nodus -- scan --dry-run
+cargo run -p nodus-scan
+```
+
+Next: [4.2 Developing nodus-prune](../service-prune/).

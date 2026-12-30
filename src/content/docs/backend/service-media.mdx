@@ -1,0 +1,113 @@
+---
+title: 3.2 Developing nodus-media
+description: Architecture of crates/media, crates/storage, and services/media — variant serving, ffmpeg/ffprobe previews, BlurHash, OpenAPI, and cluster read-repair.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-media` serves uploaded originals and rendered variants from content-addressed disk storage so large media transfers never starve JSON API workers. It runs both standalone (`services/media`) and as `nodus media-worker` in the umbrella binary.
+
+## Crate & Module Map
+
+Three crates cooperate to store, transform, verify, and serve media bytes:
+
+<FileTree>
+- nodus-backend/
+  - services/media/src/
+    - main.rs (spawns OpenAPI docs reporter, calls nodus_server_media::run)
+  - crates/storage/src/
+    - lib.rs (re-exports BlobStore, LocalDiskBlobStore, Capability)
+    - blob.rs (content-addressed SHA-256 BlobStore trait & ByteRange)
+    - local.rs (LocalDiskBlobStore filesystem implementation)
+    - token.rs (signed short-lived Capability tokens)
+  - crates/media/src/
+    - lib.rs (Layer enum, CachePolicy TTLs, blurhash() encoder)
+    - run.rs (plan(), plan_on(), serve(), heartbeat & repair loops)
+    - serve.rs (public & /internal/* Axum router, range slicing, read-repair)
+    - process.rs (image/ffmpeg/ffprobe transcoding & video_thumbnail_preview)
+    - profile.rs (avatar, header, avatar_static, header_static rendering)
+    - cluster.rs (rendezvous placement, replication budgets & peer HTTP calls)
+    - repair.rs (periodic catalogue-vs-disk repair pass)
+    - hash.rs (lowercase SHA-256 hex digest helper)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`nodus_server_media::run::serve` prepares the database pool, resolves `NODUS_MEDIA_NODE` and `NODUS_MEDIA_ENDPOINT`, and starts two optional background loops:
+
+1. **Cluster heartbeat (`spawn_heartbeat`):** Writes membership rows via `media_nodes::heartbeat` every `HEARTBEAT_EVERY = 15s` and forgets stale nodes every `40` ticks (`~10 min`) using `cluster::MEMBER_MAX_AGE`.
+2. **Repair walk (`spawn_repair`):** Enabled only when `NODUS_MEDIA_CLUSTER_TOKEN` is set and `NODUS_MEDIA_REPAIR != off`. Runs every `REPAIR_EVERY = 600s` (overridable via `NODUS_MEDIA_REPAIR_SECS`).
+
+```mermaid
+flowchart TD
+  REQ["GET /media/{id}/{layer}"]
+  CAT["Lookup catalogue & hidden() check"]
+  DISK["Read local digest file"]
+  REPAIR["copy_from_peers (single-flight Notify)"]
+  SLICE["Range slice + nosniff + sandbox CSP"]
+
+  REQ --> CAT
+  CAT --> DISK
+  DISK -->|"miss (cluster)"| REPAIR
+  DISK -->|"hit"| SLICE
+  REPAIR --> SLICE
+```
+
+### Upload vs. Serving Split
+
+- **Uploads** arrive on `nodus-api` (`crates/api/src/media.rs`), which writes content-addressed originals, enqueues processing, and returns HTTP `202` immediately (`processing_state = 'pending'`).
+- **Serving** lives in `crates/media/src/serve.rs`:
+  - Public routes: `/media/default-avatar.png`, `/media/openapi.json` (`MEDIA_OPENAPI_JSON`), `/media/{id}`, and `/media/{id}/{layer}`.
+  - Internal cluster routes (registered **only** when `NODUS_MEDIA_CLUSTER_TOKEN` is set): `PUT|GET|HEAD|DELETE /internal/media/{digest}` and `GET /internal/placement/{digest}`, capped at `MAX_INTERNAL_UPLOAD = 64 MiB`.
+- **Security headers:** Every served response sets `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. Non-allowlisted MIME types are forced to `application/octet-stream` with `Content-Disposition: attachment`. A `416` range error overrides `Cache-Control` to `no-store`.
+
+### `ffmpeg`, `ffprobe` & BlurHash (`process.rs`)
+
+- **`blurhash(bytes)` (`lib.rs`):** Decodes images directly via the `image` crate and encodes a 4×3 BlurHash placeholder paired with natural dimensions.
+- **`video_dimensions(source)` (`process.rs`):** Invokes `ffprobe` (overridable via `NODUS_FFPROBE`) with `-show_entries stream=width,height -of csv=s=x:p=0`.
+- **`video_thumbnail_preview(source)` (`process.rs`):** Extracts one frame scaled to max `320px` via `ffmpeg` (overridable via `NODUS_FFMPEG`), computes its BlurHash via `crate::blurhash`, and pairs that hash with the **full probed dimensions** (not the downscaled thumbnail size). This path also acts as the fallback for image formats the `image` crate cannot decode (such as AVIF).
+
+### Cluster Read-Repair (`Serving::copy_from_peers`)
+
+When a replica misses a digest locally, `copy_from_peers` uses a single-flight `Mutex<HashMap<String, Arc<Notify>>>` map (`inflight`):
+
+- The first miss becomes the **leader**, asks placement peers sequentially within `PEER_BUDGET = 6s`, writes the result atomically via `.{digest}.{ulid}.part` rename, removes the map entry, and wakes waiters.
+- Concurrent misses wait on `notify.notified()` (bounded by `PEER_BUDGET`) and re-read from local disk, avoiding thundering-herd peer fetches.
+
+## Storage, IPC & Cross-Service Contracts
+
+| Contract | Details |
+| --- | --- |
+| `BlobStore` (`crates/storage`) | Content-addressed by lowercase 64-char SHA-256 hex digest; decoupled from signed `Capability` tokens. |
+| `Layer` (`crates/media/src/lib.rs`) | `preview`, `compressed`, `lossless`, `avatar`, `header`, `avatar_static`, `header_static`. Still layers (`avatar_static`, `header_static`) **never** fall back to an animated original. |
+| `hidden()` guard | Quarantined attachments (`quarantine_state == "quarantined"`), deleted accounts, and suspended accounts return `404` on **every** layer. |
+| OpenAPI reporting | `services/media/src/main.rs` calls `nodus_server_proto::spawn_docs_reporter("nodus-media", MEDIA_BUILD_VERSION, MEDIA_BUILD_SHA, openapi_json().to_owned())`. |
+
+## Step-by-Step Recipe: Add a New Variant Layer
+
+<Steps>
+  1. **Add the variant to `Layer` in `crates/media/src/lib.rs`**, updating `as_str()`, `is_long_lived()`, `is_still()`, `is_profile()`, and `Display`.
+  2. **Define its retention TTL in `CachePolicy::ttl`** so `nodus-prune` and `Cache-Control` headers stay aligned.
+  3. **Wire the route match arm in `serve_variant` (`crates/media/src/serve.rs`)** and implement rendering in `process.rs` or `profile.rs` (keeping still layers strictly single-frame).
+  4. **Ensure atomic writes** by using `write_atomically` so concurrent readers never observe partial files.
+  5. **Add unit tests** at the bottom of the modified module (`#[cfg(test)] mod tests`) covering layer parsing, fallback behavior, and cache headers.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-server-media -p nodus-storage --all-targets -- -D warnings
+
+# Unit tests (ffmpeg/ffprobe tests require ffmpeg installed)
+cargo test -p nodus-storage
+cargo test -p nodus-server-media --lib blurhash
+cargo test -p nodus-server-media --lib video_thumbnail_preview
+
+# Dry-run or start standalone
+cargo run -p nodus -- media-worker --dry-run
+cargo run -p nodus-media
+```
+
+Next: [3.3 Backfill, Media Proxy, BlurHash & Translation](../federation-media/).

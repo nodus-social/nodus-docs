@@ -1,0 +1,85 @@
+---
+title: "5.2.1 nodus-api (Core API, Auth & Federation)"
+description: Operational guide for nodus-api covering lifecycle, ffmpeg/ffprobe bundling, shared media storage, horizontal scaling, rate-limit multiplication, AP delivery, media proxy, sync WS, and BlurHash recomputation.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-api` is the public heart of Nodus. It serves the Mastodon-, Misskey-, and Nodus-compatible HTTP APIs, built-in OAuth 2.1 and optional OIDC auth pages, ActivityPub actor/inbox/outbox endpoints, zero-origin federated media ingestion (writing remote attachments, avatars, banners, emojis, role icons, and decorations into local `/media/{id}` storage), live client streaming (including multiplexed `/api/v1/sync/ws` WebSocket sync), and the embedded OpenAPI reporter that pushes specs to `nodus-docs`.
+
+## 1. Runtime Behavior & Lifecycle
+
+On startup, `nodus-api` validates mail/confirmation invariants (failing fast if `NODUS_REQUIRE_EMAIL_CONFIRMATION=true` without `NODUS_SMTP_HOST`), prepares PostgreSQL migrations, optionally connects to Valkey invalidation pub/sub (`NODUS_VALKEY_URL`), and spawns its in-process background loops:
+
+- **Outbound ActivityPub delivery worker (`outbox.rs`):** Claims queued activities every `20s` (batch `20`, `60s` claim lease, `15s` per-inbox timeout), pins outbound connections against SSRF, and signs deliveries with `NODUS_FEDERATION_KEY_PATH`.
+- **Scheduled status publisher (`schedules.rs`):** Publishes due scheduled posts using the same pool and signing keys.
+- **Remote media preview enrichment (`media_preview.rs`):** Sweeps remote image/video rows missing `blurhash`, `width`, or `height` every `30s` (batch `8`, concurrency `3`, `8 MiB` image / `24 MiB` video cap), decoding with `image` or falling back to `ffmpeg`/`ffprobe`.
+- **Domain blocklist subscription sweep (`admin/blocklist.rs`):** Periodically syncs subscribed remote blocklists using the outbound SSRF guard.
+- **Mail outbox & Web Push workers:** Started conditionally when `NODUS_SMTP_HOST` or `NODUS_VAPID_*` keys are configured.
+- **Graceful shutdown:** Installs a shutdown watch channel (`live::install_shutdown`) so open SSE/WebSocket streams close cleanly instead of hanging on retired sockets.
+
+### Bundled `ffmpeg` / `ffprobe` & `--recompute-blurhashes`
+
+Because `nodus-api` handles synchronous media uploads and remote preview enrichment in-process, the `ghcr.io/nodus-social/nodus-backend-api` image installs `ffmpeg` and `ffprobe` (the only image besides `nodus-media` that carries them). It also provides the one-shot `--recompute-blurhashes` maintenance flag and `POST /api/v1/admin/media/recompute-blurhashes` admin endpoint documented in [4.1 Upgrades, Migrations & Atomic SSR Swaps](../operations/#4-recomputing-all-blurhashes-maintenance-backfill).
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Stores accounts, statuses, OAuth/OIDC sessions, outbox queue, translation cache, and sync logs.
+- **Shared media volume (required across replicas):** Both `api` and `media` must read/write the same `NODUS_MEDIA_DIR` and `NODUS_MEDIA_VARIANTS_DIR` (or use `NODUS_MEDIA_CLUSTER_URL` + `NODUS_MEDIA_CLUSTER_TOKEN`).
+- **Federation RSA private key:** `NODUS_FEDERATION_KEY_PATH` (mode `0600`, UID `10001`), mounted read-only into every replica.
+- **Valkey / Redis (optional, recommended for `>1` replica):** Enables shared home timeline caching and cross-replica invalidation pub/sub.
+- **Internal gRPC targets (optional):** `NODUS_PROPAGATOR_GRPC_URL` (push micro-batched events) and `NODUS_DOCS_GRPC_URL` (push compile-time OpenAPI spec).
+
+## 3. Distribution & Scaling Options
+
+`nodus-api` scales **horizontally** behind Caddy or any HTTP/1.1+WebSocket load balancer. Health-check `GET /readyz` for load balancer routing and `GET /healthz` for container liveness.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Scale nodus-api to 3 replicas with Docker Compose
+    docker compose -f /etc/nodus/compose.yml up -d --scale api=3
+
+    # Verify readiness and active replicas
+    docker compose -f /etc/nodus/compose.yml ps api
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Scale nodus-api with podman compose (or deploy nodus-api@1..3 Quadlet template units)
+    podman compose -f /etc/nodus/compose.yml up -d --scale api=3
+
+    # Verify active replicas
+    podman compose -f /etc/nodus/compose.yml ps api
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="caution" title="Rate-limit & outbound fetch budget multiplication">
+  Inbound rate limits (`NODUS_RATE_LIMIT_*`) and outbound fetch budgets (`NODUS_OUTBOUND_*`) are **process-local**. With `N` replicas, effective fleet rate is `N ×` the configured per-process limit. Divide per-process values by `N` (or enforce hard client limits at Caddy) so remote peers and origin servers are not hammered during bursts.
+</Aside>
+
+### Proxy & Zero-Origin Media Considerations
+
+- **Real client IPs:** Always list Caddy's exact IP/CIDR in `NODUS_TRUSTED_PROXIES`. Without it, every user collapses into one shared rate-limit bucket and triggers `429` errors.
+- **Internal SSR lane:** List your `nodus-web-server` host IP/CIDR in `NODUS_INTERNAL_SOURCES` so server-side page hydration uses the separate `NODUS_RATE_LIMIT_INTERNAL_RPM` bucket (`600` RPM default).
+- **Zero-origin federated media:** Remote attachments, avatars, headers, custom emojis, role icons, avatar decorations, and link-preview images are ingested into content-addressed local storage (`<NODUS_MEDIA_DIR>/<sha256>`) and referenced via `federated_media_source` / `media_reference`, so browsers fetch only `/media/{id}` from `nodus-media` and never leak visitor IPs to origin servers. Size shared media disk capacity accordingly.
+- **Multiplexed `/api/v1/sync/ws`:** Client WebSocket connections stay open long-term; ensure Caddy disables read timeouts on WebSocket/SSE routes (`flush_interval -1`).
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Baseline (1 replica) | Scaled Community |
+| --- | --- | --- |
+| **CPU** | `0.5–1 vCPU` (spikes during upload/preview) | `2 vCPU × 2+` replicas |
+| **RAM** | `256–512 MiB` | `512 MiB–2 GiB` per replica |
+| **DB Pool** | `NODUS_DATABASE_CONNECTIONS=10` | Size `replicas × pool < Pg max_connections` |
+
+Key variables: `NODUS_BIND`, `NODUS_DATABASE_URL`, `NODUS_FEDERATION_KEY_PATH`, `NODUS_TRUSTED_PROXIES`, `NODUS_INTERNAL_SOURCES`, `NODUS_VALKEY_URL`, `NODUS_MEDIA_DIR`, `NODUS_MEDIA_VIDEO_CODEC`, `NODUS_PROPAGATOR_GRPC_URL`, `NODUS_DOCS_GRPC_URL`, `NODUS_RATE_LIMIT_*`, `NODUS_OUTBOUND_*`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **If 1 of N replicas crashes:** Caddy routes traffic to healthy replicas immediately via `/readyz`; in-flight ActivityPub deliveries retain their `60s` claim lease and are retried by surviving replicas.
+- **If all `nodus-api` replicas are down:** Public APIs, login, AP inbox/outbox, and `/api/v1/sync/ws` stop. Already-federated media bytes on `nodus-media` and queued peer sync on `nodus-sync-provider` keep serving from disk/Postgres.
+- **Recovery:** Check `journalctl` / container logs for startup validation errors (missing SMTP, malformed CIDR, unreadable `federation.pem`), verify Postgres via `/readyz`, and restart.
+
+**Next:** [5.2.2 nodus-media (Media Worker & Variants) →](../service-media/)

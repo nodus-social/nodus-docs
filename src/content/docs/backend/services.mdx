@@ -1,5 +1,5 @@
 ---
-title: 3.1 Sync Provider, Sync Listener & Contract Tests
+title: "6.3 Shared sync-protocol Crate & Contract Tests"
 description: Walkthrough of server-sdk/crates/sync-protocol, services/sync-provider, services/sync-listener, and protocol.json conformance tests.
 ---
 
@@ -86,4 +86,4 @@ Each peer loop (`run_peer_loop`) handles both Level 1 and Level 2 peers cleanly:
 5. **Streaming & batched writes:** Parses SSE (`sse.rs`) or WebSocket frames through `GapTracker`, monitors heartbeat drift (`HEARTBEAT_DRIFT_GRACE = 30s`), and flushes verified local writes in batches of **`MAX_WRITE_BATCH = 50`** or every **`WRITE_FLUSH_INTERVAL = 250ms`**.
 6. **Backoff:** On transient errors or `Retry-After` responses, sleeps with exponential backoff capped from `2s` (`BACKOFF_BASE_SECS`) to `60s` (`BACKOFF_CAP_SECS`).
 
-Next: [3.2 Backfill Workers, Media Pipeline & Translation](../federation-media/).
+Next: [7.1 Developing nodus-feed](../service-feed/).

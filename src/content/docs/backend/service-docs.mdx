@@ -1,0 +1,94 @@
+---
+title: 5.2 Developing nodus-docs
+description: Push-based gRPC DocsRegistry, TTL lease map, fleet version-drift detection, OpenAPI archive persistence, and Swagger UI in services/docs.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-docs` is Nodus's opt-in, **push-based** `OpenAPI` 3.1 aggregator, fleet version-drift detector, and Swagger UI. Instead of polling every service container, backend processes (`nodus-api`, `nodus-media`, and any future service) push their compile-time `OpenAPI` document over internal gRPC (`DocsRegistry`) on startup and renew their lease periodically.
+
+## Crate & Module Map
+
+Like `nodus-propagator`, `nodus-docs` is a single self-contained service crate under `services/docs/`:
+
+<FileTree>
+- nodus-backend/
+  - services/docs/
+    - Cargo.toml
+    - src/
+      - lib.rs (AppState, Registry, DocsRegistry gRPC, Axum Swagger UI router, run_until)
+      - main.rs (tracing init, calls nodus_docs::run)
+  - crates/proto/src/
+    - lib.rs (generated nodus.docs protobuf bindings and spawn_docs_reporter helper)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`run_until(http_bind, grpc_bind, stop)` loads any existing `{service}__{version}.json` archives from `NODUS_DOCS_ARCHIVE_DIR` (default `/var/lib/nodus/openapi-archive`) and starts two listeners sharing `Arc<RwLock<Registry>>`:
+
+1. **Internal gRPC server (`0.0.0.0:3007` default, `NODUS_DOCS_GRPC_BIND`):** Serves `DocsRegistry` (`register_spec`, `deregister_instance`).
+2. **Public/edge HTTP server (`0.0.0.0:3006` default, `NODUS_BIND`):** Serves `/healthz`, `/` and `/api/docs` (Swagger UI), `/api/docs/status` (fleet health + drift JSON), and `/api/docs/specs/{service}/{version}` (live or archived `OpenAPI` 3.1 JSON with optional `?tag=` filter).
+
+```mermaid
+flowchart TD
+  SVC["nodus-api / nodus-media startup"]
+  GRPC["gRPC DocsRegistry (:3007)"]
+  REG["In-Memory Registry + TTL Leases"]
+  DISK["Archive Dir ({service}__{version}.json)"]
+  HTTP["HTTP Swagger UI & /api/docs/status (:3006)"]
+
+  SVC -->|"spawn_docs_reporter (60s renew)"| GRPC
+  GRPC --> REG
+  GRPC -->|"first time seen"| DISK
+  REG --> HTTP
+  DISK --> HTTP
+```
+
+### TTL Leases, Archiving & Drift Detection (`Registry`)
+
+- **Lease expiration:** Every `RegisterSpecRequest` clamps `ttl_secs` to `15..=3600` seconds and sets `expires_at = Instant::now() + ttl`. `prune_expired()` removes stale replicas before reads and writes.
+- **Historical archive:** The first time a `(service, version)` pair is registered, `nodus-docs` sanitizes both keys (`sanitize_key`), pretty-prints the `OpenAPI` document, writes `{service}__{version}.json` into `archive_dir`, and keeps it in `archived_specs`.
+- **Fleet version drift:** `drifted_services()` groups live instances by `service` and flags any service with **more than one** active `version` string — surfacing a warning banner inside Swagger UI and setting `drift_detected: true` on `GET /api/docs/status`.
+- **Tag filtering:** `GET /api/docs/specs/{service}/{version}?tag=<name>` trims `paths` to only operations carrying that tag, keeping the served spec compact for targeted integrations.
+
+<Aside type="note" title="Opt-In by Design">
+  Operators who do not want public API docs simply omit `nodus-docs` (or set `NODUS_AIO_DISABLE_DOCS=1` in `nodus aio`). When `NODUS_DOCS_GRPC_URL` is unset, `spawn_docs_reporter` in `nodus-api` and `nodus-media` becomes a silent no-op.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+| Interface | Default Bind / Env | Contract |
+| --- | --- | --- |
+| gRPC `DocsRegistry` | `0.0.0.0:3007` (`NODUS_DOCS_GRPC_BIND`) | `register_spec(RegisterSpecRequest)`, `deregister_instance(DeregisterInstanceRequest)` |
+| HTTP Swagger UI | `0.0.0.0:3006` (`NODUS_BIND`) | `GET /`, `GET /api/docs` |
+| Fleet status JSON | `0.0.0.0:3006` | `GET /api/docs/status` (`drift_detected`, `drifted_services`, `live`, `instances`, `archived`) |
+| Spec serving | `0.0.0.0:3006` | `GET /api/docs/specs/{service}/{version}?tag=...` |
+| Archive storage | `/var/lib/nodus/openapi-archive` | `NODUS_DOCS_ARCHIVE_DIR` (persistent volume across restarts) |
+
+## Step-by-Step Recipe: Register a New Service's OpenAPI Spec
+
+<Steps>
+  1. **Expose a compile-time `openapi_json()` helper** in your service crate along with its version and git SHA constants (see `nodus_server_api::openapi` or `nodus_server_media::serve`).
+  2. **Call `nodus_server_proto::spawn_docs_reporter(...)`** during service startup, passing `service`, `version`, `git_sha`, and the JSON string.
+  3. **Wire `NODUS_DOCS_GRPC_URL`** (e.g. `http://docs:3007`) in Compose/systemd — no changes to `services/docs/` are required!
+  4. **Verify registration** by opening `GET /api/docs/status` and confirming your service appears under `live[]` with `drift_detected: false`.
+  5. **In `nodus aio`**, `services/nodus/src/main.rs` automatically registers `nodus-api` and `nodus-media` against the co-located `docs` gRPC listener whenever `NODUS_AIO_DISABLE_DOCS` is unset.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+# Dry-run plan check
+cargo run -p nodus-nodus -- docs --dry-run
+
+# Run standalone with a local archive directory
+NODUS_BIND=127.0.0.1:3006 \
+NODUS_DOCS_GRPC_BIND=127.0.0.1:3007 \
+NODUS_DOCS_ARCHIVE_DIR=/tmp/nodus-openapi \
+cargo run -p nodus-docs
+
+# Lint & check (Rust edition 2021)
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-docs --all-targets -- -D warnings
+```
+
+**Next:** [6.1 Developing nodus-sync-provider →](../service-sync-provider/)

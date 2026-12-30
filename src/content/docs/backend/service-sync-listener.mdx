@@ -1,0 +1,100 @@
+---
+title: 6.2 Developing nodus-sync-listener
+description: Supervised peer tasks in services/sync-listener — Control gRPC, Level 1/Level 2/snapshot flows, GapTracker, SSE/WS clients, and batched writes.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-sync-listener` is the subscriber half of Nodus Sync Protocol v1 (`nodus.sync.v1`). It spawns one supervised async task per active row in `sync_subscription`, discovers each peer's conformance level, manages lease creation and renewal, and writes incoming entities into local PostgreSQL in bounded batches.
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/services/sync-listener/
+  - Cargo.toml
+  - src/
+    - main.rs (calls nodus_sync_listener::run)
+    - lib.rs (Control gRPC Worker, peer seeding, supervise_peers loop)
+    - config.rs (ListenerConfig, StreamTransport Sse|WebSocket, NODUS_SYNC_PEERS)
+    - client.rs (HTTP-signed SyncClient for discovery, leases, delta, snapshot, reconcile)
+    - peer.rs (run_peer_loop, Level 1/2, GapTracker, batched writes, backoff)
+    - sse.rs (zero-panic incremental SseParser)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+At startup, `nodus_sync_listener::run` parses `NODUS_SYNC_PEERS` (comma-separated `host` or `host:instance_public` entries), seeds them into `sync_subscription`, mounts the optional gRPC `Control` service, and starts `supervise_peers`.
+
+- **`Control` gRPC `Worker` (`lib.rs`):** Accepts `work == ""`, `"sync"` (wakes `supervise_peers` via `sync_wake.notify_one()`), or `"reconcile"` (wakes **every** peer task via `reconcile_wake.notify_waiters()`).
+- **`supervise_peers` (`lib.rs`):** Polls `sync::list_active_subscriptions` every `30s` (or on `sync_wake`), aborting tasks for removed peers and spawning `peer::run_peer_loop` for new ones.
+
+```mermaid
+sequenceDiagram
+  participant L as run_peer_loop
+  participant P as Remote Provider
+  participant G as GapTracker + Buffer
+  participant DB as Local Postgres
+
+  L->>P: GET /.well-known/nodus-sync
+  P-->>L: SyncManifest (conformance)
+  L->>P: POST /leases (renew at 50% TTL)
+  L->>P: POST /snapshot or /delta
+  L->>P: GET /stream (SSE or WS)
+  P-->>L: DeltaBatch / GapNotice
+  L->>G: on_batch() -> buffer (50 / 250ms)
+  G->>DB: apply_remote_event + progress
+```
+
+### Level 1, Level 2 & Snapshot Lifecycle (`peer.rs`)
+
+1. **Discovery:** Fetches `/.well-known/nodus-sync`. If `!manifest.supports_stream()`, executes `reconcile_peer_dedup` (`reconcile/buckets` → `reconcile/inventory` → `fetch` in chunks clamped to `1..=100`) and sleeps for `reconcile_interval` (default `21_600s`, min `60s`, env `NODUS_SYNC_RECONCILE_INTERVAL_SECS`).
+2. **Lease lifecycle (`ensure_lease`):** Reuses an existing lease while `expires_at - now >= 6h`; otherwise renews via `PATCH /leases/{id}` (TTL `86_400s`), falling back to `POST /leases` on `404`/`410`. Sets `suppress_ap_push = sub.suppress_ap_push && config.suppress_ap_push`.
+3. **Cold-start snapshot:** When `last_applied_seq == 0` and `sub.filter.mode == FilterMode::InstancePublic`, calls `POST /snapshot` for `Profiles` and `Statuses` in pages of `100` before tailing the live stream.
+4. **Delta catch-up & `410` recovery:** Calls `POST /delta` (`limit: 200, coalesce: true`). On `ClientError::CursorExpired`, runs `reconcile_peer_dedup` to heal drift and retries delta from the reconciled watermark.
+5. **Streaming & batched writes:**
+   - Transport selected by `NODUS_SYNC_TRANSPORT` (`sse` default, or `ws`/`websocket`).
+   - Incoming batches pass through `GapTracker::new(start_seq, 64)` (`AlreadyApplied`, `ApplyNow`, `NeedDelta`, `BufferOverflowReconcile`).
+   - Verified events accumulate in `write_buf` and flush via `flush_write_buf` at **`MAX_WRITE_BATCH = 50`** or every **`WRITE_FLUSH_INTERVAL = 250ms`**.
+   - SSE heartbeat drift exceeding **`HEARTBEAT_DRIFT_GRACE = 30s`** triggers an automatic `catch_up_delta`.
+6. **Backoff:** Transient errors use `backoff_secs(attempt)` from `BACKOFF_BASE_SECS = 2s` capped at `BACKOFF_CAP_SECS = 60s`. Explicit `Retry-After` responses sleep for `retry_after_secs`.
+
+<Aside type="note" title="Incremental SSE Parser (sse.rs)">
+  `SseParser::push` handles arbitrary UTF-8 chunk splits, `\r\n` and `\n` line endings, comment keepalives (`: keepalive`), `id:`, `event:`, and multi-line `data:` concatenation without panicking or allocating unbounded frame state.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+| Setting / Table | Default / Role |
+| --- | --- |
+| `sync_subscription` | Stores `peer_domain`, `base_url`, `filter`, `lease_id`, `lease_expires_at`, `last_applied_seq`, `suppress_ap_push`, and last error |
+| `NODUS_FEDERATION_KEY_PATH` / `NODUS_FEDERATION_KEY` | RSA private key used to sign requests as `{base_url}/actor#main-key` |
+| `NODUS_SYNC_PEERS` | Comma-separated startup seed list (`host` or `host:instance_public`) |
+| `NODUS_SYNC_TRANSPORT` | `sse` (default) or `ws` / `websocket` |
+| `NODUS_SYNC_SUPPRESS_AP_PUSH` | Default `true` (disabled by `0`/`false`/`no`) |
+| gRPC `Control` | Accepts `work: "" | "sync" | "reconcile"` via `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` |
+
+## Step-by-Step Recipe: Extend Event Handling or Add a Transport Hook
+
+<Steps>
+  1. **Add new entity application logic in `crates/store/src/sync.rs`** (`apply_remote_event`, `apply_remote_entity`, or `apply_remote_tombstone`), keeping writes idempotent and guarded by `_nodus_sync_version`.
+  2. **Map any new `SyncScope` in `reconcile_peer_dedup` and `run_snapshot_bootstrap`** inside `services/sync-listener/src/peer.rs`.
+  3. **Respect `GapTracker` ordering:** Always call `flush_write_buf` before executing a delta catch-up or dedup reconcile so watermarks stay monotonic.
+  4. **Add unit tests** at the bottom of `peer.rs`, `config.rs`, or `sse.rs` (`#[cfg(test)] mod tests`) covering parsing, snapshot mapping, and backoff bounds.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-sync-listener --all-targets -- -D warnings
+
+# Unit tests (no Postgres required)
+cargo test -p nodus-sync-listener --lib
+
+# Dry-run or run standalone
+cargo run -p nodus -- sync-listener --dry-run
+NODUS_SYNC_PEERS="peer.example" cargo run -p nodus-sync-listener
+```
+
+Next: [6.3 Shared sync-protocol Crate & Contract Tests](../services/).

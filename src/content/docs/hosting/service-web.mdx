@@ -1,0 +1,87 @@
+---
+title: "5.2.3 nodus-web (Leptos SSR & WASM Edge)"
+description: Operational guide for nodus-web (nodus-web-server and /srv/nodus WASM bundle) covering stateless edge scaling, LXC/VM placement, atomic binary swaps, and zero-origin media rendering.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-web` is the Leptos SSR server (`nodus-web-server`, installed as `/usr/local/bin/nodus-server` on bare-metal edge hosts) paired with the compiled `wasm32` client bundle and CSS assets in `/srv/nodus/`. It owns **no database connection and no recommendation scoring logic** — it renders core-first HTML with embedded `#nodus-page` JSON islands by calling `nodus-api` over HTTP.
+
+## 1. Runtime Behavior & Lifecycle
+
+- **Core-first SSR + WASM hydration:** Handles local and remote thread/profile/timeline routes (`/@user@host/{id}`, `/@user@host`, home, local, federated, search, lists, bookmarks, notifications), embedding serialized `#nodus-page` data so the WASM client mounts with zero passive `"Loading…"` flashes.
+- **Backend hydration (`NODUS_HYDRATE_URL`):** When `NODUS_TRY_HYDRATE=1`, SSR fetches core entities from `nodus-api` using a separate internal rate-limit lane (`NODUS_INTERNAL_SOURCES`).
+- **Translation endpoint proxy:** When `NODUS_TRANSLATE_URL` is configured (e.g. LibreTranslate at `http://10.0.1.20:5000/translate`), `nodus-web-server` tokenizes HTML pieces and forwards batched `format: "text"` translation requests.
+- **Zero-origin media rendering:** Renders both local and federated remote media strictly from the homeserver's `/media/{id}` URLs so visiting browsers never establish direct connections to arbitrary remote Fediverse hosts.
+- **Static bundle serving:** Serves immutable hashed WASM, JS, CSS, and icon assets directly from `NODUS_ASSET_DIR` (`/srv/nodus/`).
+
+## 2. Statefulness & External Dependencies
+
+- **No PostgreSQL dependency:** `nodus-web` never touches Postgres or Redis directly.
+- **Session store (`NODUS_SESSIONS`):** Stores web sessions in a local JSON file by default. For multi-replica SSR, either enable sticky cookies on the load balancer (source IP or session cookie hash) or run one lightweight `nodus-ssr` per edge region pointing at the backend API.
+- **External HTTP dependencies:**
+  - `nodus-api` (`NODUS_HYDRATE_URL`) — required for SSR hydration.
+  - LibreTranslate (`NODUS_TRANSLATE_URL`, optional) — only needed if post translation is enabled.
+
+## 3. Distribution & Scaling Options
+
+Because `nodus-web` is tiny and has no DB credentials, placing it on a dedicated **edge LXC/VM alongside Caddy** is the cleanest production layout — keeping `nodus-web`'s larger image layers off small backend root disks.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Run standalone nodus-web container pointing at backend API
+    docker run -d --name nodus-web --restart unless-stopped \
+      -p 127.0.0.1:8080:8080 \
+      -e NODUS_LISTEN=0.0.0.0:8080 \
+      -e NODUS_ASSET_DIR=/srv/nodus \
+      -e NODUS_INSTANCE_HOST=nodus.example \
+      -e NODUS_BASE_URL=https://nodus.example \
+      -e NODUS_HYDRATE_URL=http://backend.internal:3000 \
+      -e NODUS_TRY_HYDRATE=1 \
+      ghcr.io/nodus-social/nodus-web:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Run standalone rootless Podman nodus-web container
+    podman run -d --name nodus-web --restart unless-stopped \
+      -p 127.0.0.1:8080:8080 \
+      -e NODUS_LISTEN=0.0.0.0:8080 \
+      -e NODUS_ASSET_DIR=/srv/nodus \
+      -e NODUS_INSTANCE_HOST=nodus.example \
+      -e NODUS_BASE_URL=https://nodus.example \
+      -e NODUS_HYDRATE_URL=http://backend.internal:3000 \
+      -e NODUS_TRY_HYDRATE=1 \
+      ghcr.io/nodus-social/nodus-web:main
+    ```
+  </TabItem>
+</Tabs>
+
+For bare-metal/LXC atomic extraction & swaps into `/usr/local/bin/nodus-server` (`root:root 0755`) and `/srv/nodus/` (`caddy:caddy`) — including timestamped backups and rollback — follow [4.1 Upgrades, Migrations & Atomic SSR Swaps](../operations/#3-atomic-extraction--swap-of-nodus-web-separate-ssr-host).
+
+<Aside type="note" title="Register SSR source CIDR on nodus-api">
+  Add every `nodus-web` host IP/CIDR to `NODUS_INTERNAL_SOURCES` on `nodus-api`. Otherwise SSR hydration shares the anonymous `120` RPM bucket and can trip `429` throttling during traffic spikes or crawler bursts.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Baseline | High-Traffic Edge |
+| --- | --- | --- |
+| **CPU** | `0.25–0.5 vCPU` | `1–2 vCPU` per replica |
+| **RAM** | `64–192 MiB` | `256–512 MiB` |
+| **Disk** | `~200 MiB` (`/usr/local/bin/nodus-server` + `/srv/nodus`) | Same (plus timestamped `.bak` binary) |
+
+Key variables: `NODUS_LISTEN` (`127.0.0.1:8080`), `NODUS_ASSET_DIR` (`/srv/nodus`), `NODUS_SESSIONS`, `NODUS_INSTANCE_HOST`, `NODUS_BASE_URL`, `NODUS_HYDRATE_URL`, `NODUS_HYDRATE_TOKEN`, `NODUS_TRY_HYDRATE` (`1`), `NODUS_TRANSLATE_URL`, `NODUS_TRANSLATE_API_KEY`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-web` is down:** Browser page loads fail (`502`/`503` at Caddy), while **ActivityPub federation, NSP v1 sync, and native/third-party Mastodon/Misskey clients continue unaffected**.
+- **If `nodus-web` fails after an upgrade:** Roll back atomically in seconds:
+  ```sh
+  mv -f /usr/local/bin/nodus-server.bak-<timestamp> /usr/local/bin/nodus-server
+  systemctl restart nodus-ssr.service
+  ```
+- **Asset/binary mismatch guard:** Always swap `/usr/local/bin/nodus-server` and `/srv/nodus/` together from the same `nodus-web` image pull so WASM hashes referenced in SSR HTML always exist on disk.
+
+**Next:** [5.3.1 nodus-prune (Retention & Compaction) →](../service-prune/)

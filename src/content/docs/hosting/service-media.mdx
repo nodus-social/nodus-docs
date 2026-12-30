@@ -1,0 +1,79 @@
+---
+title: "5.2.2 nodus-media (Media Worker & Variants)"
+description: Operational guide for nodus-media covering ffmpeg/ffprobe VP8/VP9 transcoding, BlurHash generation, CPU isolation, shared storage vs rendezvous clustering, and CDN caching.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-media` serves uploaded media blobs and SHA-256 content-addressed variants over HTTP (`0.0.0.0:3003` in Compose/systemd) and isolates CPU-heavy `ffmpeg`/`ffprobe` video transcoding and BlurHash extraction away from `nodus-api`.
+
+## 1. Runtime Behavior & Lifecycle
+
+- **Byte & variant serving:** Serves originals and responsive compressed variants with HTTP byte-range support (`Range` / `206 Partial Content`) and immutable cache headers suited for reverse-proxy or CDN caching.
+- **Transcoding & BlurHash:** Uses bundled `ffmpeg` and `ffprobe` (`NODUS_MEDIA_VIDEO_CODEC`, defaulting to `vp8` because software VP8 is substantially faster than VP9 without hardware encoders) plus `blurhash` encoding (`4×3` components) for instant placeholders.
+- **Membership heartbeat:** Records a live heartbeat row in `media_nodes` every `15s` and forgets stale nodes older than `600s` (`MEMBER_MAX_AGE`) once every 40 ticks (~10 min).
+- **Cluster read-repair loop (optional):** When `NODUS_MEDIA_CLUSTER_TOKEN` is set and `NODUS_MEDIA_REPAIR` is not `off`, waits `60s` on startup then walks every `600s` (`NODUS_MEDIA_REPAIR_SECS`) to replicate missing digests across rendezvous-hashed peers (`REPLICAS = 2`).
+- **Single-flight peer miss fetch:** On a local cache miss in cluster mode, concurrent requests coalesce onto one peer fetch (`GET /internal/media/{digest}`) with `x-internal-forwarded` loop prevention and a `2s` per-peer deadline.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Stores the media catalogue (`media`, variants, and `media_nodes` membership).
+- **Disk storage (`NODUS_MEDIA_DIR` and `NODUS_MEDIA_VARIANTS_DIR`):** Holds content-addressed original digests and generated variants.
+- **System binaries:** `ffmpeg` and `ffprobe` (preinstalled in `ghcr.io/nodus-social/nodus-backend-media`; override paths with `NODUS_FFMPEG` / `NODUS_FFPROBE`).
+- **Shared secret (cluster mode only):** `NODUS_MEDIA_CLUSTER_TOKEN` (`x-nodus-cluster` header) authenticates `/internal/media/*` peer reads and fan-out deletes.
+
+## 3. Distribution & Scaling Options
+
+You have two ways to scale `nodus-media` beyond one container:
+
+1. **Shared filesystem / NFS (simplest):** Mount the exact same `media-data` volume (NFSv4, CephFS, GlusterFS, or host RAID bind) into every `api` and `media` replica.
+2. **Rendezvous peer cluster (no shared FS required):** Give each node a unique `NODUS_MEDIA_NODE`, a reachable private `NODUS_MEDIA_ENDPOINT`, and a shared `NODUS_MEDIA_CLUSTER_TOKEN`. Highest-random-weight hashing places every digest on 2 live nodes automatically with zero central directory lookup.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Run nodus-media with dedicated CPU cap so transcoding cannot starve nodus-api
+    docker run -d --name nodus-media --restart unless-stopped \
+      --cpus="2.0" --memory="4g" \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_BIND=0.0.0.0:3003 \
+      -e NODUS_MEDIA_VIDEO_CODEC=vp8 \
+      -v media-data:/var/lib/nodus/media \
+      ghcr.io/nodus-social/nodus-backend-media:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Run rootless Podman with CPU/RAM caps and SELinux :Z volume labeling
+    podman run -d --name nodus-media --restart unless-stopped \
+      --cpus="2.0" --memory="4g" \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_BIND=0.0.0.0:3003 \
+      -e NODUS_MEDIA_VIDEO_CODEC=vp8 \
+      -v media-data:/var/lib/nodus/media:Z \
+      ghcr.io/nodus-social/nodus-backend-media:main
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="tip" title="CDN and immutable cache headers">
+  Because media digests and variants are content-addressed, put Cloudflare, BunnyCDN, or a local Caddy disk cache in front of `/media/*`. This absorbs repeat reads of popular viral attachments and leaves `nodus-media` free for uploads and range-seek video streams.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Baseline | High-Upload / Video Host |
+| --- | --- | --- |
+| **CPU** | `1–2 vCPU` (bursty on `ffmpeg`) | `4+ vCPU` isolated from `api` |
+| **RAM** | `256–512 MiB` | `2–4 GiB` (concurrent video encodes) |
+| **Disk I/O** | Moderate SSD | RAID/NVMe sized for `NODUS_MEDIA_DIR` |
+
+Key variables: `NODUS_BIND` (`0.0.0.0:3003`), `NODUS_MEDIA_DIR`, `NODUS_MEDIA_VARIANTS_DIR`, `NODUS_MEDIA_VIDEO_CODEC` (`vp8` / `vp9`), `NODUS_MEDIA_NODE`, `NODUS_MEDIA_ENDPOINT`, `NODUS_MEDIA_CLUSTER_TOKEN`, `NODUS_MEDIA_REPAIR` (`off` to disable), `NODUS_MEDIA_REPAIR_SECS`, `NODUS_FFMPEG`, `NODUS_FFPROBE`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-media` is down:** Text posts, timelines, auth, and ActivityPub federation continue normally, but uploaded `/media/*` images and videos return `502`/`503` (cached CDN hits keep working).
+- **If 1 of 2 cluster nodes fails:** Surviving node serves its local copy or serves remaining replicas cleanly; after `600s` (`MEMBER_MAX_AGE`) the dead node drops out of placement and repair restores `REPLICAS = 2` on healthy nodes.
+- **Recovery:** Verify disk space (`df -h`), check `ffmpeg -encoders | grep libvpx`, confirm ownership (`UID 10001` on `NODUS_MEDIA_DIR`), and restart. Variants can always be rebuilt from originals; back up `NODUS_MEDIA_DIR` originals first.
+
+**Next:** [5.2.3 nodus-web (Leptos SSR & WASM Edge) →](../service-web/)

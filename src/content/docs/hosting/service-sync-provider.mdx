@@ -1,0 +1,86 @@
+---
+title: "5.5.1 nodus-sync-provider (Inbound Peer Sync)"
+description: Operational guide for nodus-sync-provider covering :3010 HTTP/SSE/WS serving, PgListener + 1s poll, 3s interactions coalescer, horizontal scaling, HTTP/3, and allowlist policy.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-sync-provider` serves the inbound **Nodus Sync Protocol v1 (`nodus.sync.v1`)** surface (`0.0.0.0:3010`) to remote peer instances — including discovery (`/.well-known/nodus-sync`), Level 1 content-digest reconciliation (`/reconcile/*`, `/fetch`), and Level 2 lease-backed delta/snapshot SSE and WebSocket streams (`/federation/sync/v1/*`).
+
+## 1. Runtime Behavior & Lifecycle
+
+- **PostgreSQL event pump (`run_pg_event_pump`):** Opens a `PgListener` on channel `nodus_sync_events` paired with a **`1s` poll fallback** (batch `200`). If the LISTEN connection drops, it logs a warning and continues seamlessly via polling without dropping subscriber streams.
+- **Serialize-once fan-out (`SyncHub`):** Each non-interaction `sync_event` is serialized **once** into a shared `Arc<str>` and delivered via non-blocking `try_send` to every matching subscriber (bounded queue capacity `256`). A slow peer receives a `Gap` notice (`missed_from_seq`..`missed_to_seq`) rather than blocking healthy peers.
+- **Global `interactions` coalescer:** High-churn counter updates (likes, boosts, replies) are coalesced globally per `entity_uri` inside `NODUS_SYNC_INTERACTIONS_COALESCE_MS` (default `3000ms`, max `30000ms`), then serialized once and broadcast to interested subscribers.
+- **Privacy & policy enforcement:** Never exposes non-public statuses in `sync_event`, `/snapshot`, `/reconcile/*`, or `/fetch`. Enforces `NODUS_SYNC_FULL_POLICY` (default **`allowlist`**) for full `instance_public` leases.
+- **HTTP/3 advertisement:** Sends `Alt-Svc: h3=":443"; ma=86400` (`NODUS_SYNC_HTTP3_ALT_SVC`) on discovery and stream responses so compatible peers upgrade to QUIC at your Caddy edge.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Reads `sync_meta`, `sync_entity_version`, `sync_event`, and `sync_lease` (schema `0097_nodus_sync_protocol.sql`). Note that `nodus-prune` handles expiring old rows and advancing `log_floor_seq`.
+- **No media volume or RSA private key required** for serving public event logs (peers authenticate via HTTP Signatures resolved against their public keys).
+- **Edge proxy:** Caddy terminates TLS + HTTP/3 (`443/udp`) and proxies `/.well-known/nodus-sync` and `/federation/sync/v1/*` with **`flush_interval -1`** and `read_timeout 0`.
+
+## 3. Distribution & Scaling Options
+
+`nodus-sync-provider` **scales horizontally without sticky routing**. Level 1 reconciliation endpoints (`/reconcile/*`, `/fetch`) are completely stateless against Postgres, and Level 2 SSE/WS streams carry an explicit `from_seq` cursor — if a replica restarts or a peer reconnects to a different replica, it resumes cleanly from its last applied sequence (or triggers `/snapshot` if behind `log_floor_seq` with `410 cursor_expired`).
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker run -d --name nodus-sync-provider --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_SYNC_PROVIDER_BIND=0.0.0.0:3010 \
+      -e NODUS_SYNC_FULL_POLICY=allowlist \
+      -e NODUS_SYNC_FULL_ALLOWLIST=peer-a.example,peer-b.example \
+      -e NODUS_SYNC_INTERACTIONS_COALESCE_MS=3000 \
+      ghcr.io/nodus-social/nodus-backend-sync-provider:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name nodus-sync-provider --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_SYNC_PROVIDER_BIND=0.0.0.0:3010 \
+      -e NODUS_SYNC_FULL_POLICY=allowlist \
+      -e NODUS_SYNC_FULL_ALLOWLIST=peer-a.example,peer-b.example \
+      -e NODUS_SYNC_INTERACTIONS_COALESCE_MS=3000 \
+      ghcr.io/nodus-social/nodus-backend-sync-provider:main
+    ```
+  </TabItem>
+</Tabs>
+
+Minimal Caddy rule ensuring unbuffered streaming and HTTP/3 pass-through:
+
+```text
+@sync path /.well-known/nodus-sync /federation/sync/v1/*
+handle @sync {
+    reverse_proxy sync-provider:3010 {
+        flush_interval -1
+        transport http {
+            read_timeout 0
+        }
+    }
+}
+```
+
+<Aside type="caution" title="Keep allowlist as the default full-sync policy">
+  Leaving `NODUS_SYNC_FULL_POLICY=allowlist` prevents unknown scrapers from opening `instance_public` bulk snapshot/stream leases. Add approved partner domains in lowercase (comma-separated) to `NODUS_SYNC_FULL_ALLOWLIST`.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Baseline | High Peer Fan-Out |
+| --- | --- | --- |
+| **CPU** | Low (`0.1–0.5 vCPU`, serialize-once) | `1–2 vCPU × 2+` replicas |
+| **RAM** | `48–128 MiB` | `256–512 MiB` per replica |
+| **DB Connections** | 1 dedicated `PgListener` + pool | Account for `PgListener` per replica |
+
+Key variables: `NODUS_SYNC_PROVIDER_BIND` (`0.0.0.0:3010`), `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_SYNC_FULL_POLICY` (`allowlist` | `open` | `disabled`), `NODUS_SYNC_FULL_ALLOWLIST`, `NODUS_SYNC_INTERACTIONS_COALESCE_MS` (`3000`), `NODUS_SYNC_EVENT_RETENTION_SECS` (`604800`), `NODUS_SYNC_HTTP3_ALT_SVC` (`h3=":443"; ma=86400`; empty disables).
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-sync-provider` is down:** Local users and standard ActivityPub federation are **completely unaffected**. Subscribing NSP peers hold their last cursor and automatically catch up via `/delta` (within the 7-day retention window) or `/reconcile/*` once the provider restarts.
+- **Recovery:** Restart the service and verify `GET /.well-known/nodus-sync` returns `200` with your current `full_sync_policy`.
+
+**Next:** [5.5.2 nodus-sync-listener (Outbound Peer Subscriber) →](../service-sync-listener/)

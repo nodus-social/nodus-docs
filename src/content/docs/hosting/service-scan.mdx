@@ -1,0 +1,76 @@
+---
+title: "5.3.2 nodus-scan (Content & Media Scanner)"
+description: Operational guide for nodus-scan covering scheduled discovery/execution sweeps, external scanner egress, DB leasing, gRPC Control triggers, and safe omission.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-scan` evaluates local and federated text, images, and videos against operator-configured external moderation/classification scanners and applies verdicts (review queue item, sensitive flag, or deletion) asynchronously. Running it as its own worker guarantees a slow ML model or unreachable third-party scanner can **never** slow down `nodus-api` request handlers.
+
+## 1. Runtime Behavior & Lifecycle
+
+Every `5s` (`TICK = 5s`, or immediately on a gRPC `Control/Trigger` call), `nodus-scan` runs two phases:
+
+1. **Discovery pass (`DISCOVERY = 32` per kind):** Finds statuses and `image`/`video` media rows that were never queued for active scanner types (including items posted while a scanner was down or before it was registered) and enqueues them in Postgres.
+2. **Execution pass (`BATCH = 8`, `LEASE_SECONDS = 120`):** Claims up to `8` queued scans with a generous `120s` lease (accommodating cold ML model loads), posts payloads (up to `8 KiB` plain text for text scanners, or media URLs for image/video scanners) to each configured scanner endpoint, and applies the returned signals and rules.
+
+Accepted gRPC `TriggerRequest.work` values are `""` or `"scan"`.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Reads scanner registry, rules, unqueued content, and leased job rows; writes verdicts and moderation review items.
+- **Outbound HTTP egress:** Must reach every configured scanner endpoint (self-hosted classifier container or external API) and `NODUS_BASE_URL` if scanners fetch media URLs directly.
+- **No media volume required:** `nodus-scan` passes media URLs (`{base_url}/...`) rather than reading local files directly.
+- **No public ports:** Optional `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` only.
+
+## 3. Distribution & Scaling Options
+
+- **Safe omission:** If you configure zero external scanners, you can safely **omit `nodus-scan`** entirely from Compose, Quadlet, or systemd with zero impact on core Nodus functionality.
+- **Singleton recommended (multi-replica safe):** `1` replica handles typical community throughput (`8` leased scans every `5s`). Because jobs use Postgres leases (`120s`), scaling to `2` replicas is safe when running many slow GPU/CPU classifiers in parallel.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker run -d --name nodus-scan --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3101 \
+      ghcr.io/nodus-social/nodus-backend-scan:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name nodus-scan --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3101 \
+      ghcr.io/nodus-social/nodus-backend-scan:main
+    ```
+  </TabItem>
+</Tabs>
+
+Trigger an immediate sweep after adding a new scanner or moderation rule:
+
+```sh
+grpcurl -plaintext -d '{"work":"scan"}' 127.0.0.1:3101 nodus.control.Control/Trigger
+```
+
+<Aside type="tip" title="Keep egress scoped">
+  Put `nodus-scan` on an internal network that can reach Postgres and your scanner services (avoid exposing `nodus-scan` on the public `edge` network). If a scanner runs on the same internal VLAN, keep its URL private and allow it in your egress rules.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Typical Footprint |
+| --- | --- |
+| **CPU** | Very low (`<0.1 vCPU`) — heavy inference lives in the external scanner |
+| **RAM** | `32–64 MiB` |
+| **Network** | Outbound HTTP to configured scanner endpoints only |
+
+Key variables: `NODUS_DATABASE_URL`, `NODUS_BASE_URL` (used to build media URLs sent to scanners), `NODUS_TELEMETRY_SOCKET` **or** `NODUS_TELEMETRY_BIND` (never both). Scanner URLs, secrets, timeouts, and action rules live in PostgreSQL (managed via admin API).
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-scan` is down:** Posting, reading, media serving, and federation continue normally. Unscanned items simply remain unqueued in Postgres until `nodus-scan` returns, at which point the discovery pass automatically catches up without data loss.
+- **If an external scanner times out:** `nodus-scan` logs the failure and continues servicing all other configured scanners — one broken model cannot stall the sweep.
+- **Recovery:** Restart `nodus-scan` and verify connectivity to scanner endpoints. Expired `120s` leases are reclaimed automatically.
+
+**Next:** [5.4.1 nodus-propagator (SSE Push & Micro-Batching) →](../service-propagator/)

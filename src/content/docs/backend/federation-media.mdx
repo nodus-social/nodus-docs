@@ -1,5 +1,5 @@
 ---
-title: 3.2 Backfill Workers, Media Pipeline & Translation
+title: "3.3 Backfill, Media Proxy, BlurHash & Translation"
 description: Remote graph/outbox/thread backfill, Misskey live streaming, ffmpeg/ffprobe and BlurHash media processing, and batched LibreTranslate HTML caching.
 ---
 
@@ -50,6 +50,16 @@ Both the `api` and `media` role images ship `ffmpeg` and `ffprobe` (overridable 
 
 - **Dimension extraction:** Images decode metadata directly; videos (and `ffmpeg`-decodable formats such as AVIF) invoke `ffprobe` to record natural width and height inside `media_attachment.meta`, allowing the frontend to render exact `aspect-ratio` boxes without layout shift.
 - **BlurHash generation:** For videos and AVIF images, `process.rs` extracts a single scaled frame via `ffmpeg` and generates the BlurHash string paired with the full probed dimensions. The frontend caches 12×12 BlurHash placeholders to avoid re-decoding during scroll.
+- **Background enrichment (`crates/api/src/media_preview.rs`):** Remote images and videos missing `blurhash`, `width`, or `height` are enriched in memory (capped at `8 MiB` / `24 MiB`, concurrency `3`, respecting `pauses::in_force`).
+- **Backfill & recompute (`--recompute-blurhashes` & `POST /api/v1/admin/media/recompute-blurhashes`):** The one-shot CLI flag (`nodus-api --recompute-blurhashes`) and admin endpoint (`POST /api/v1/admin/media/recompute-blurhashes`) federate all remaining remote attachments/profiles/emojis/badges/decorations/cards and unconditionally recompute BlurHashes and dimensions across all local and remote `media_attachment` and `account` rows.
+
+### Zero-Origin Federated Media & Reference Tracking (`0098_federated_media_refs.sql`)
+
+Rather than running a pass-through proxy that relays remote URLs on every request, Nodus **federates and references** remote media as first-class local `media_attachment` rows served exclusively from `/media/{id}` by `nodus-media`:
+
+- **Content-addressed ingestion (`crates/api/src/federated_media.rs`):** Remote attachments, avatars, banners, custom emojis, role icons, avatar decorations, and link-preview card images are fetched once (with SSRF pinning, `pauses::in_force` checks, size/timeout caps, and single-flight coalescing), written atomically to `<NODUS_MEDIA_DIR>/<sha256>`, and indexed in `federated_media_source (remote_url, media_id)`.
+- **Reference-counted emoji & asset retention (`media_reference` + `custom_emoji.media_id`):** Whenever a local or remote **post** or **reaction** uses a custom emoji, Nodus records `(media_id, 'status_emoji' | 'status_reaction_emoji', status_id)` in `media_reference` (alongside `account_emoji`, `account_role_icon`, `account_decoration`, and `link_preview_image`). `crates/store/src/media_refs.rs` protects any `media_attachment` row referenced by a live post, live account, link preview, or `custom_emoji` row from `nodus-prune` sweeps — and automatically allows cleanup once the last referencing post is deleted.
+- **Zero-origin DTO guarantee:** `AccountDto`, `MediaAttachmentDto`, `emoji`, `roles`, and `link_preview` emit only local `/media/...` URLs (never raw external origin URLs), so browsers never contact remote Fediverse servers for media.
 
 ## Piece-Based HTML Translation & Caching
 
@@ -80,4 +90,4 @@ flowchart LR
   Requesting batched `format: "text"` translations with alternatives preserves punctuation and short-phrase context across inline markup boundaries while collapsing an entire multi-paragraph post into minimal network round trips.
 </Aside>
 
-Next: [3.3 OAuth 2.1, Custom OIDC, Invites & Session Security](../auth-and-security/).
+Next: [3.4 Auth, OIDC, Invites & Session Security](../auth-and-security/).

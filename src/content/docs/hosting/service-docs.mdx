@@ -1,0 +1,73 @@
+---
+title: "5.4.2 nodus-docs (Push OpenAPI Aggregator)"
+description: Operational guide for nodus-docs covering push-based gRPC OpenAPI aggregation, TTL leases, archive persistence, fleet version-drift detection, and unified singleton placement.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-docs` is an **opt-in, zero-polling** OpenAPI 3.1 aggregator, fleet version-drift detector, and interactive Swagger UI. Instead of scraping backends, running services push their compile-time OpenAPI JSON specs to `nodus-docs` over internal gRPC (`DocsRegistry` on `:3007`) on startup and renew their leases periodically.
+
+## 1. Runtime Behavior & Lifecycle
+
+- **Internal gRPC ingest (`:3007`):** Accepts `RegisterSpec` and `DeregisterInstance` calls. Each registered instance receives an in-memory TTL lease clamped to `15–3600s`; expired entries are pruned automatically on write and excluded from status responses.
+- **Fleet drift detection:** Groups live instances by `(service, version)`. Whenever two live replicas of the same service report different versions (for example, mid-rollout or a stuck node), `nodus-docs` flags `drift_detected: true` in `/api/docs/status` and shows a warning banner + `[DRIFT]` badge in Swagger UI.
+- **Historical spec archive:** Automatically writes each newly seen `(service, version)` spec as `{service}__{version}.json` under `NODUS_DOCS_ARCHIVE_DIR` (default `/var/lib/nodus/openapi-archive`) and reloads archived files on startup.
+- **HTTP endpoints (`:3006`):**
+  - `GET /healthz` — liveness probe (`200 ok`).
+  - `GET /` and `GET /api/docs` — Swagger UI listing live and archived specs.
+  - `GET /api/docs/status` — JSON summary of live instances, drift flags, and archived specs.
+  - `GET /api/docs/specs/{service}/{version}` — serves a spec (supports optional `?tag=<name>` filtering).
+
+## 2. Statefulness & External Dependencies
+
+- **No PostgreSQL dependency:** Uses **in-memory** lease tracking plus a small local directory (`NODUS_DOCS_ARCHIVE_DIR`) for historical JSON specs.
+- **Network reachability:** Backend services (`api`, `media`, etc.) push to `NODUS_DOCS_GRPC_URL` (e.g. `http://docs:3007`). Keep `:3007` strictly on the `internal` network or loopback.
+- **Opt-in design:** Operators who do not want public or internal Swagger UI simply omit `nodus-docs` and leave `NODUS_DOCS_GRPC_URL` unset.
+
+## 3. Distribution & Scaling Options
+
+Run **exactly 1 replica** of `nodus-docs`. Because live leases are stored in process memory, running multiple replicas fragments the registry and prevents a unified fleet version-drift view.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker run -d --name nodus-docs --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3006 \
+      -e NODUS_DOCS_GRPC_BIND=0.0.0.0:3007 \
+      -e NODUS_DOCS_ARCHIVE_DIR=/var/lib/nodus/openapi-archive \
+      -v docs-archive:/var/lib/nodus/openapi-archive \
+      ghcr.io/nodus-social/nodus-backend-docs:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name nodus-docs --restart unless-stopped \
+      -e NODUS_BIND=0.0.0.0:3006 \
+      -e NODUS_DOCS_GRPC_BIND=0.0.0.0:3007 \
+      -e NODUS_DOCS_ARCHIVE_DIR=/var/lib/nodus/openapi-archive \
+      -v docs-archive:/var/lib/nodus/openapi-archive:Z \
+      ghcr.io/nodus-social/nodus-backend-docs:main
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="tip" title="Mount the archive volume if you compare past releases">
+  Without a persistent volume at `NODUS_DOCS_ARCHIVE_DIR`, restarting `nodus-docs` drops previously archived specs until live instances push their current versions again.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Typical Footprint |
+| --- | --- |
+| **CPU** | Negligible (`<0.05 vCPU`) |
+| **RAM** | `16–48 MiB` |
+| **Disk** | `<10 MiB` (compressed JSON specs in archive dir) |
+
+Key variables: `NODUS_BIND` (`0.0.0.0:3006`), `NODUS_DOCS_GRPC_BIND` (`0.0.0.0:3007`), `NODUS_DOCS_ARCHIVE_DIR` (`/var/lib/nodus/openapi-archive`). On publisher services (`api`, `media`, etc.), set `NODUS_DOCS_GRPC_URL=http://docs:3007`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **Zero production impact:** If `nodus-docs` crashes or is omitted, all user APIs, federation, and background jobs continue without interruption. Only `/api/docs` and `/api/docs/status` become unavailable.
+- **Recovery:** Restart `nodus-docs`. Running services automatically re-register on their next lease renewal tick, and archived specs load immediately from `NODUS_DOCS_ARCHIVE_DIR`.
+
+**Next:** [5.5.1 nodus-sync-provider (Inbound Peer Sync) →](../service-sync-provider/)

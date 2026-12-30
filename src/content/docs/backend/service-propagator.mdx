@@ -1,0 +1,104 @@
+---
+title: 5.1 Developing nodus-propagator
+description: Micro-batched gRPC EventPropagator coalescing, BTreeMap<PendingKey, WireUpdate> deduplication, and SSE topic fan-out in services/propagator.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-propagator` is an internal-to-edge fan-out service that absorbs bursts of rapid domain updates (such as counter bumps on a viral post), coalesces duplicates inside a short micro-batch window, and pushes batched SSE frames to subscribers watching specific topics.
+
+## Crate & Module Map
+
+Unlike `api`/`media`/`scan`/`prune`, `nodus-propagator` is small enough that its library and binary live together under `services/propagator/`:
+
+<FileTree>
+- nodus-backend/
+  - services/propagator/
+    - Cargo.toml
+    - src/
+      - lib.rs (PropagatorState, EventPropagator gRPC, Axum SSE router, run_until)
+      - main.rs (tracing init, calls nodus_propagator::run)
+  - crates/proto/src/
+    - lib.rs (generated nodus.events protobuf bindings)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+`run_until(http_bind, grpc_bind, stop)` starts three concurrent loops wired together by a shared `PropagatorState`:
+
+1. **gRPC server (`0.0.0.0:3009` default, `NODUS_PROPAGATOR_GRPC_BIND`):** Serves `nodus.events.EventPropagator` with `publish(UpdateEvent)` and `publish_batch(UpdateBatch)`.
+2. **Micro-batch flusher:** Fires every `NODUS_PROPAGATOR_BATCH_MS` (default `150ms`, clamped `25..=5000ms`), draining pending coalesced updates and broadcasting them by topic. Also flushes immediately whenever `pending.len() >= max_batch` (`NODUS_PROPAGATOR_MAX_BATCH`, default `100`, clamped `1..=5000`).
+3. **HTTP SSE server (`0.0.0.0:3008` default, `NODUS_BIND`):** Exposes `/healthz` and `GET /api/v1/stream/topics?topics=...` with a 20-second SSE keepalive.
+
+```mermaid
+flowchart LR
+  SRC["gRPC publish / publish_batch"]
+  MAP["BTreeMap PendingKey -> WireUpdate"]
+  FLUSH["150ms tick or max_batch (100)"]
+  BCAST["broadcast::Sender WireBatch (4096)"]
+  SSE["GET /api/v1/stream/topics"]
+
+  SRC --> MAP
+  MAP --> FLUSH
+  FLUSH --> BCAST
+  BCAST --> SSE
+```
+
+### How Coalescing Works (`PropagatorState`)
+
+```rust
+type PendingKey = (String, String, String); // (topic, kind, entity_id)
+```
+
+- When `enqueue(ev)` inserts into `BTreeMap<PendingKey, WireUpdate>`, a newer update for the same `(topic, kind, entity_id)` **overwrites** the previous one inside the batch window.
+- `flush_map` regroups surviving entries into `BTreeMap<String, Vec<WireUpdate>>` keyed by `topic` and emits one `WireBatch` per topic onto `broadcast::channel(4096)`.
+- Clients subscribe with a comma-separated topic filter (`?topics=status:123,account:456:followers`). An empty filter receives every topic. Each SSE frame uses `event: batch` with JSON-serialized `WireBatch`.
+
+<Aside type="note" title="Stateless & Lossy by Design">
+  `nodus-propagator` holds **no database pool**. It accelerates live UI counters and topic updates; slow SSE subscribers drop lagged frames silently (`BroadcastStream::filter_map(|msg| msg.ok()?)`). Durable event replication belongs in `nodus-sync-provider`, not here.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+| Interface | Default Bind / Env | Contract |
+| --- | --- | --- |
+| gRPC `EventPropagator` | `0.0.0.0:3009` (`NODUS_PROPAGATOR_GRPC_BIND`) | `publish(UpdateEvent) -> PublishAck`, `publish_batch(UpdateBatch) -> PublishAck` |
+| HTTP SSE | `0.0.0.0:3008` (`NODUS_BIND`) | `GET /api/v1/stream/topics?topics=...` emitting `event: batch` |
+| Health probe | `0.0.0.0:3008` | `GET /healthz` returning `"ok"` |
+| Umbrella integration | `plan_on(var, default_http)` | Used by `nodus propagator` and `nodus aio` |
+
+### Environment Variables
+
+| Variable | Default | Bounds | Purpose |
+| --- | --- | --- | --- |
+| `NODUS_BIND` | `0.0.0.0:3008` | SocketAddr | Public/edge HTTP SSE bind |
+| `NODUS_PROPAGATOR_GRPC_BIND` | `0.0.0.0:3009` | SocketAddr | Internal gRPC ingress bind |
+| `NODUS_PROPAGATOR_BATCH_MS` | `150` | `25..=5000` | Micro-batch flush interval |
+| `NODUS_PROPAGATOR_MAX_BATCH` | `100` | `1..=5000` | Eager flush threshold |
+
+## Step-by-Step Recipe: Add a New Topic Convention
+
+<Steps>
+  1. **Pick a stable, namespaced topic string** following existing conventions: `status:<id>`, `account:<id>:followers`, `account:<id>:following`, or `user:<id>`.
+  2. **Choose a `(kind, entity_id)` pair** that reflects coalescing semantics — two updates with the same triple inside `batch_ms` collapse to the latest payload.
+  3. **Emit from the producer** via `EventPropagatorClient::publish` or `publish_batch` with valid JSON in `payload_json` and millisecond `ts_ms`.
+  4. **Subscribe from clients** via `GET /api/v1/stream/topics?topics=<your-topic>` and handle `event: batch` arrays idempotently (keeping reconnect fallback to REST/SQL).
+  5. **If adding custom batching or filtering**, update `PropagatorState::flush_map` / `stream_topics` in `services/propagator/src/lib.rs` and verify with `#[cfg(test)] mod tests` at the bottom of the file.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-propagator --all-targets -- -D warnings
+cargo test -p nodus-propagator
+
+# Run standalone
+NODUS_PROPAGATOR_BATCH_MS=150 cargo run -p nodus-propagator
+
+# Quick smoke check (SSE stream)
+curl -N "http://127.0.0.1:3008/api/v1/stream/topics?topics=status:123"
+```
+
+Next: [5.2 Developing nodus-docs](../service-docs/).

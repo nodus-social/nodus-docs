@@ -1,0 +1,84 @@
+---
+title: "5.5.2 nodus-sync-listener (Outbound Peer Subscriber)"
+description: Operational guide for nodus-sync-listener covering long-lived outbound SSE/WS streams, GapTracker, batched writes, Level 1 catch-up, Control trigger, and 1-replica-per-peer-set scaling.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-sync-listener` is the outbound subscriber worker for **Nodus Sync Protocol v1 (`nodus.sync.v1`)**. It maintains persistent SSE or WebSocket connections to remote NSP-capable peers, renews leases, verifies sequence continuity with `GapTracker`, batches ingested writes into PostgreSQL, and runs periodic Level 1 dedup reconciliation against peers that do not support streaming.
+
+## 1. Runtime Behavior & Lifecycle
+
+Per configured peer in `sync_subscription` (seeded from `NODUS_SYNC_PEERS`), `nodus-sync-listener` runs an independent supervision loop:
+
+1. **Manifest discovery:** Fetches `/.well-known/nodus-sync` on the remote peer. If the peer is Level 1 dedup-only, runs `reconcile/buckets` → `inventory` → `fetch` and sleeps for `NODUS_SYNC_RECONCILE_INTERVAL_SECS` (default `21600s` = `6h`, minimum `60s`).
+2. **Lease management:** Creates or renews (`PATCH`) a `24h` lease when `<6h` remain, requesting `suppress_ap_push` when `NODUS_SYNC_SUPPRESS_AP_PUSH=true` (default) so duplicate public ActivityPub deliveries are suppressed.
+3. **Cold-start snapshot & delta catch-up:** For `instance_public` peers with `last_applied_seq == 0`, runs paginated `/snapshot` bootstrap (`limit: 100`). Catches up missed sequences via `/delta` (`limit: 200`); on `410 cursor_expired`, runs Level 1 dedup reconciliation automatically before resuming.
+4. **Live SSE/WS tailing + `GapTracker`:** Tracks sequence watermarks (out-of-order buffer `64`), monitors heartbeat drift (`HEARTBEAT_DRIFT_GRACE = 30s`), and resolves gaps or overflows via targeted delta pulls or reconciliation.
+5. **Batched local writes:** Buffers incoming live events and flushes to Postgres every **`50` events or `250ms`** (`MAX_WRITE_BATCH = 50`, `WRITE_FLUSH_INTERVAL = 250ms`), updating `last_applied_seq` atomically after each flush.
+6. **Bounded backoff:** Failed peer loops back off exponentially from `2s` up to `60s` without disturbing healthy peers.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Persists `sync_subscription`, lease IDs, `last_applied_seq`, and `sync_remote_version` (preventing stale ActivityPub overwrites via `_nodus_sync_version`).
+- **Federation RSA private key (required for signed peer auth):** `NODUS_FEDERATION_KEY_PATH` (preferred, mode `0600`) or `NODUS_FEDERATION_KEY` inline fallback.
+- **Outbound HTTPS egress:** Must reach remote peer domains over HTTPS (and WSS when `NODUS_SYNC_TRANSPORT=ws`).
+- **No public ports:** Exposes optional gRPC `Control` listener on `NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND` (`""`, `"sync"`, or `"reconcile"`).
+
+## 3. Distribution & Scaling Options
+
+Run **1 replica per peer set**. Do **not** run two identical `nodus-sync-listener` containers pointing at the same `sync_subscription` rows — duplicate workers open duplicate leases and duplicate SSE/WS streams against remote peers, wasting bandwidth and racing on `last_applied_seq`.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    docker run -d --name nodus-sync-listener --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3104 \
+      -e NODUS_SYNC_TRANSPORT=sse \
+      -e NODUS_SYNC_SUPPRESS_AP_PUSH=true \
+      -e NODUS_SYNC_PEERS="peer-a.example:instance_public,peer-b.example" \
+      -v /etc/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro \
+      ghcr.io/nodus-social/nodus-backend-sync-listener:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    podman run -d --name nodus-sync-listener --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3104 \
+      -e NODUS_SYNC_TRANSPORT=sse \
+      -e NODUS_SYNC_SUPPRESS_AP_PUSH=true \
+      -e NODUS_SYNC_PEERS="peer-a.example:instance_public,peer-b.example" \
+      -v /etc/nodus/keys/federation.pem:/etc/nodus/keys/federation.pem:ro,Z \
+      ghcr.io/nodus-social/nodus-backend-sync-listener:main
+    ```
+  </TabItem>
+</Tabs>
+
+Trigger an immediate catch-up or Level 1 dedup audit without waiting for the 6-hour timer:
+
+```sh
+grpcurl -plaintext -d '{"work":"reconcile"}' 127.0.0.1:3104 nodus.control.Control/Trigger
+```
+
+<Aside type="note" title="SSE vs WebSocket transport">
+  `NODUS_SYNC_TRANSPORT=sse` (default) works cleanly through virtually every HTTP/2 and HTTP/3 reverse proxy with automatic keep-alives. Switch to `ws` only when peers specifically require bidirectional WebSocket framing.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Typical Footprint |
+| --- | --- |
+| **CPU** | Low (`0.1–0.3 vCPU`) |
+| **RAM** | `48–128 MiB` (scales gently with peer count and batch buffers) |
+| **Network** | Persistent outbound TLS/SSE or WSS connections (1 per peer) |
+
+Key variables: `NODUS_DATABASE_URL`, `NODUS_DOMAIN`, `NODUS_BASE_URL`, `NODUS_FEDERATION_KEY_PATH`, `NODUS_SYNC_PEERS` (`host` or `host:instance_public`), `NODUS_SYNC_SUPPRESS_AP_PUSH` (`true`), `NODUS_SYNC_TRANSPORT` (`sse` | `ws`), `NODUS_SYNC_RECONCILE_INTERVAL_SECS` (`21600`), `NODUS_TELEMETRY_SOCKET` **or** `NODUS_TELEMETRY_BIND`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-sync-listener` is down (or omitted):** Local timelines, posting, auth, media, and inbound ActivityPub continue normally. Outbound NSP streams pause until restarted; when `nodus-sync-listener` comes back, every peer resumes cleanly from its stored `last_applied_seq` (or automatically falls back to Level 1 reconciliation if the remote log rotated past `410 cursor_expired`).
+- **Recovery:** Check `NODUS_FEDERATION_KEY_PATH` permissions (`0600`, UID `10001`), inspect peer backoff messages in logs, restart, and optionally trigger `{"work":"reconcile"}`.
+
+**Next:** [5.6.1 nodus-feed & nodus-calc (Discovery & Ranking) →](../service-recommender/)

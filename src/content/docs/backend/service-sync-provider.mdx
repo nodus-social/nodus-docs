@@ -1,0 +1,98 @@
+---
+title: 5.2 Developing nodus-docs
+description: Push-based gRPC DocsRegistry aggregator, TTL leases, fleet drift detection, disk archiving, tag filtering, and spawn_docs_reporter in services/docs.
+---
+
+import { Aside, FileTree, Steps } from "@astrojs/starlight/components";
+
+`nodus-docs` is an **opt-in, zero-polling** OpenAPI 3.1 aggregator, fleet version-drift detector, and historical spec archive. Instead of scraping every running container, backend services push their compile-time OpenAPI JSON over internal gRPC (`DocsRegistry`) on startup and renew their lease periodically.
+
+## Crate & Module Map
+
+<FileTree>
+- nodus-backend/
+  - services/docs/
+    - Cargo.toml
+    - src/
+      - lib.rs (Registry, DocsRegistry gRPC, Axum HTTP + Swagger UI, archive loader)
+      - main.rs (tracing init, calls nodus_docs::run)
+  - crates/proto/src/
+    - lib.rs (nodus.docs protobuf bindings & spawn_docs_reporter helper)
+</FileTree>
+
+## Startup, Runtime Loop & Data Flow
+
+On boot, `run_until(http_bind, grpc_bind, stop)` reads `NODUS_DOCS_ARCHIVE_DIR` (default `/var/lib/nodus/openapi-archive`), loads all existing `{service}__{version}.json` files into `Registry.archived_specs`, and serves HTTP (`0.0.0.0:3006`) and gRPC (`0.0.0.0:3007`) concurrently.
+
+```mermaid
+flowchart LR
+  SVC["nodus-api / nodus-media (spawn_docs_reporter)"]
+  GRPC["gRPC DocsRegistry (0.0.0.0:3007)"]
+  REG["Registry (TTL leases + drifted_services)"]
+  DISK["Archive: {service}__{version}.json"]
+  UI["HTTP /api/docs & /api/docs/status (0.0.0.0:3006)"]
+
+  SVC -->|"every 60s (ttl=120s)"| GRPC
+  GRPC --> REG
+  REG --> DISK
+  REG --> UI
+```
+
+### Registry Leases, Drift Detection & Disk Archive
+
+- **TTL leases (`LiveInstance`):** `register_spec` clamps `ttl_secs` to `15..=3600` and stores `expires_at = Instant::now() + ttl`. Expired entries are pruned on registration and ignored by `live_grouped()` and `drifted_services()`.
+- **Fleet drift detection (`drifted_services()`):** Groups active instances by `service` into `BTreeMap<&str, BTreeSet<&str>>` of distinct `version` strings. Any service with **`vers.len() > 1`** is flagged in `drifted_services`, returning `drift_detected: true` to the reporter and displaying a warning banner in Swagger UI.
+- **Disk archive (`{service}__{version}.json`):** Keys are sanitized (`sanitize_key` allows ASCII alphanumeric plus `.`, `-`, `_`, `+`). The first time a `(service, version)` pair arrives, `nodus-docs` writes pretty-printed JSON to `{archive_dir}/{service}__{version}.json` and keeps it in `archived_specs`.
+- **HTTP routes:**
+  - `GET /healthz` → `"ok"`
+  - `GET /` and `GET /api/docs` → Swagger UI dropdown listing both **Live** and **Archive** specs (marking drifted services with `[DRIFT]`)
+  - `GET /api/docs/status` → JSON with `drift_detected`, `drifted_services`, `live`, `instances`, and `archived`
+  - `GET /api/docs/specs/{service}/{version}?tag=...` → serves live or archived OpenAPI JSON (strips optional `.json` suffix); `?tag=` retains only operations whose `tags` array contains the exact tag
+
+<Aside type="tip" title="Zero Overhead When Disabled">
+  Operators who do not want public API documentation simply omit the `nodus-docs` container and leave `NODUS_DOCS_GRPC_URL` unset. `spawn_docs_reporter` returns immediately without spawning a task.
+</Aside>
+
+## Storage, IPC & Cross-Service Contracts
+
+| Interface | Default Bind / Env | Contract |
+| --- | --- | --- |
+| gRPC `DocsRegistry` | `0.0.0.0:3007` (`NODUS_DOCS_GRPC_BIND`) | `register_spec`, `deregister_instance` |
+| HTTP API & Swagger UI | `0.0.0.0:3006` (`NODUS_BIND`) | `/`, `/api/docs`, `/api/docs/status`, `/api/docs/specs/{service}/{version}`, `/healthz` |
+| Archive directory | `/var/lib/nodus/openapi-archive` (`NODUS_DOCS_ARCHIVE_DIR`) | `{service}__{version}.json` |
+| Reporter helper | `nodus_server_proto::spawn_docs_reporter` | Reads `NODUS_DOCS_GRPC_URL`, `NODUS_INSTANCE_ID` / `HOSTNAME`; pushes every `60s` with `ttl_secs = 120` |
+
+## Step-by-Step Recipe: Wire a Service into `nodus-docs`
+
+<Steps>
+  1. **Emit a compile-time OpenAPI 3.1 JSON string** from your service (for example via a `build.rs` script like `crates/api/build.rs` or `crates/media/build.rs`) along with `BUILD_VERSION` and `BUILD_SHA`.
+  2. **Call `spawn_docs_reporter` in `services/<name>/src/main.rs`** before calling your library's `run()` function:
+     ```rust
+     nodus_server_proto::spawn_docs_reporter(
+         "nodus-example",
+         nodus_example::BUILD_VERSION,
+         nodus_example::BUILD_SHA,
+         nodus_example::openapi_json().to_owned(),
+     );
+     ```
+  3. **Set `NODUS_DOCS_GRPC_URL`** (e.g. `http://docs:3007`) on the service container.
+  4. **Verify registration** with `GET /api/docs/status` and confirm the service appears under `live` with zero unexpected drift.
+</Steps>
+
+## Local Run & Targeted Test Commands
+
+```sh
+cd nodus-backend
+cargo fmt --all -- --check
+RUSTFLAGS="-D warnings" cargo clippy -p nodus-docs --all-targets -- -D warnings
+cargo test -p nodus-docs
+
+# Run standalone with a local archive directory
+NODUS_DOCS_ARCHIVE_DIR=/tmp/nodus-openapi-archive cargo run -p nodus-docs
+
+# Inspect fleet status and filter by tag
+curl -s http://127.0.0.1:3006/api/docs/status | jq .
+curl -s "http://127.0.0.1:3006/api/docs/specs/nodus-api/0.1.0+dev?tag=Nodus%20API" | jq '.paths | keys'
+```
+
+Next: [6.1 Developing nodus-sync-provider](../service-sync-provider/).

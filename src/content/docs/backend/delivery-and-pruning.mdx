@@ -93,4 +93,4 @@ Each sweep executes five independent, idempotent passes:
   Advancing `sync_meta.log_floor_seq` in the same transaction that deletes expired `sync_event` rows guarantees that any listener reconnecting with an older cursor immediately receives HTTP `410 cursor_expired` with exact `log_floor_seq` and `log_head_seq` bounds, triggering clean Level 1 SHA-256 reconciliation instead of silently missing deletes.
 </Aside>
 
-Next: [3.1 Sync Provider, Sync Listener & Contract Tests](../services/).
+Next: [3.1 Developing nodus-api](../service-api/).

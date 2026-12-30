@@ -1,9 +1,9 @@
 ---
 title: Nodus Documentation
-description: Five sequential, chapter-structured books covering Nodus from product vision and hosting through ActivityPub, Nodus Sync Protocol v1, compatibility bridges, backend engineering, and the SDK/web stack.
+description: Five sequential, chapter-structured books covering Nodus from product vision and Docker/Podman hosting through ActivityPub, Nodus Sync Protocol v1, compatibility bridges, per-service backend engineering, and the SDK/web stack.
 template: splash
 hero:
-  tagline: Five progressive handbooks written to be read cover-to-cover—from what Nodus is and how to host it, through ActivityPub, Nodus Sync Protocol v1, Misskey/Mastodon compatibility, backend internals, and client development.
+  tagline: Five progressive handbooks written to be read cover-to-cover—from what Nodus is and how to host every service on Docker or Podman, through ActivityPub, Nodus Sync Protocol v1, Misskey/Mastodon compatibility, per-service backend internals, and client development.
   actions:
     - text: Start Reading (Book 1)
       link: ./overview/
@@ -22,8 +22,8 @@ import { Card, CardGrid } from "@astrojs/starlight/components";
 
     [Start Book 1 →](./overview/)
   </Card>
-  <Card title="Book 2 — Server Hosting (4 Chapters)" icon="setting">
-    **Planning → Installation → Ingress & Security → Day-2 Ops.** Launch with Nodus AIO, scale out to 10 role containers + SSR, wire HTTP/3 Caddy streaming, harden proxies and sync policies, and run atomic upgrades.
+  <Card title="Book 2 — Server Hosting (5 Chapters)" icon="setting">
+    **Planning → Deployment Paths (Docker & Podman) → Ingress & Security → Day-2 Ops → Per-Service Distribution.** Deep guides for AIO, Multi-Role Compose/Quadlet, and Umbrella/Systemd, plus distribution, scaling, and blast-radius runbooks for all 11 deployables.
 
     [Start Book 2 →](./hosting/)
   </Card>
@@ -32,13 +32,13 @@ import { Card, CardGrid } from "@astrojs/starlight/components";
 
     [Start Book 3 →](./protocols/)
   </Card>
-  <Card title="Book 4 — Backend Development (4 Chapters)" icon="laptop">
-    **Workspace → Storage & Delivery → Core Subsystems → Recommender.** Navigate Rust editions, IPC boundaries, the `crates/store` SQL seam, forward-only migrations (`0001`–`0097`), NSP services, backfill/media/auth, and `nodus-recommender` ranking math.
+  <Card title="Book 4 — Backend Development (7 Chapters)" icon="laptop">
+    **Workspace → Storage & Delivery → Dedicated Chapters for Every Service (`api`, `media`, `scan`, `prune`, `propagator`, `docs`, `sync-provider`, `sync-listener`, `feed`, `calc`).** Deep module maps, IPC contracts, extension recipes, and ranking math.
 
     [Start Book 4 →](./backend/)
   </Card>
   <Card title="Book 5 — Frontend, APIs & SDK (3 Chapters)" icon="puzzle">
-    **Server APIs → Nodus Client SDK → `nodus-web` Frontend.** Explore the canonical HTTP/SSE/WS surface, Mastodon/Misskey compatibility, the `matrix-rust-sdk`-inspired `nodus-sdk` state machine, and core-first Leptos SSR/WASM rendering and mobile performance.
+    **Server APIs → Nodus Client SDK → `nodus-web` Frontend.** Explore canonical HTTP/SSE/WS APIs (including `nodus.client_sync.v1` and zero-origin federated `/media/{id}`), the `matrix-rust-sdk`-inspired `nodus-sdk` state machine, and core-first Leptos SSR/WASM rendering.
 
     [Start Book 5 →](./frontend-sdk/)
   </Card>
@@ -49,7 +49,7 @@ import { Card, CardGrid } from "@astrojs/starlight/components";
 | If you are… | Start here | Next book |
 | --- | --- | --- |
 | Evaluating Nodus for a community or personal instance | [Book 1: About Nodus](./overview/) | [Book 2: Server Hosting](./hosting/) |
-| Deploying or operating production infrastructure | [Book 2: Server Hosting](./hosting/) | [Book 3: Protocols](./protocols/) |
+| Deploying or scaling production services (Docker or Podman) | [Book 2: Server Hosting](./hosting/) | [Book 3: Protocols](./protocols/) |
 | Designing federated software or implementing `nodus.sync.v1` | [Book 3: Protocols](./protocols/) | [Book 4: Backend Development](./backend/) |
-| Contributing to Rust backend services or ranking pipelines | [Book 4: Backend Development](./backend/) | [Book 3: Protocols](./protocols/) |
+| Contributing to any Rust backend service or ranking pipeline | [Book 4: Backend Development](./backend/) | [Book 3: Protocols](./protocols/) |
 | Building a 3rd-party client or working on `nodus-web` | [Book 5: Frontend, APIs & SDK](./frontend-sdk/) | [Book 4: Backend Development](./backend/) |

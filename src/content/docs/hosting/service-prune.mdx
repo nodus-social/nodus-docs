@@ -1,0 +1,84 @@
+---
+title: "5.3.1 nodus-prune (Retention & Compaction)"
+description: Operational guide for nodus-prune covering its hourly tick, five idempotent retention sweeps, NSP v1 log compaction, gRPC Control trigger, and safe singleton placement.
+---
+
+import { Tabs, TabItem, Aside } from "@astrojs/starlight/components";
+
+`nodus-prune` is the housekeeping worker for Nodus. It runs no HTTP listener — only an hourly timer loop (`TICK = 3600s`) and an optional gRPC `Control` listener (`NODUS_TELEMETRY_SOCKET` or `NODUS_TELEMETRY_BIND`) so operators can trigger an immediate pass without waiting for the next hour.
+
+## 1. Runtime Behavior & Lifecycle
+
+Every hour (or immediately upon receiving `nodus.control.Control/Trigger`), `nodus-prune` executes **five idempotent sweeps** sequentially:
+
+1. **Orphaned media cleanup (`runtime::prune_media`):** Deletes local uploads unreferenced by any live status, avatar/header, profile style, client style, library cover, or scheduled post after a **24-hour grace window**, then removes unreferenced SHA-256 digests and expired compressed variants.
+2. **Account tombstone erasure (`accounts::purge_due`):** Permanently erases up to `100` accounts per pass whose deletion grace period (`NODUS_ACCOUNT_DELETE_GRACE_DAYS`, default `30`) has expired.
+3. **Link-preview pruning (`link_previews::prune`):** Clears URL preview cache entries older than `7` days and rows attached to soft-deleted statuses.
+4. **Remote status TTL (`statuses::prune_unreferenced_remote`):** Removes up to `500` unreferenced cached remote statuses per hour older than `NODUS_REMOTE_STATUS_RETENTION_DAYS` (default `14`; set `0` to disable). Followed authors and statuses with local interactions are **never** pruned.
+5. **NSP v1 event log compaction (`sync::compact_expired`):** Removes `sync_event` rows older than `NODUS_SYNC_EVENT_RETENTION_SECS` (default `604800` = 7 days) and expired leases, atomically advancing `sync_meta.log_floor_seq` so late peers receive `410 cursor_expired` and re-bootstrap cleanly via `/snapshot`.
+
+## 2. Statefulness & External Dependencies
+
+- **PostgreSQL 15+ (required):** Executes all five retention queries and updates `sync_meta.log_floor_seq`.
+- **Media directory (`NODUS_MEDIA_DIR`):** Needs **read-write** access to unlink orphaned local files and expired variants (must match the directory mounted by `api` and `media`).
+- **No public ports:** Optional control socket/port only.
+
+## 3. Distribution & Scaling Options
+
+Run **exactly 1 replica** of `nodus-prune`. Although all five sweeps are idempotent, running multiple instances wastes database I/O scanning identical tables on the same hourly cadence.
+
+<Tabs syncKey="container-runtime">
+  <TabItem label="Docker">
+    ```sh
+    # Start singleton nodus-prune with local gRPC control port
+    docker run -d --name nodus-prune --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3102 \
+      -e NODUS_REMOTE_STATUS_RETENTION_DAYS=14 \
+      -e NODUS_SYNC_EVENT_RETENTION_SECS=604800 \
+      -v media-data:/var/lib/nodus/media \
+      ghcr.io/nodus-social/nodus-backend-prune:main
+    ```
+  </TabItem>
+  <TabItem label="Podman">
+    ```sh
+    # Start singleton rootless Podman nodus-prune with SELinux :Z label
+    podman run -d --name nodus-prune --restart unless-stopped \
+      --env-file /etc/nodus/nodus.env \
+      -e NODUS_TELEMETRY_BIND=127.0.0.1:3102 \
+      -e NODUS_REMOTE_STATUS_RETENTION_DAYS=14 \
+      -e NODUS_SYNC_EVENT_RETENTION_SECS=604800 \
+      -v media-data:/var/lib/nodus/media:Z \
+      ghcr.io/nodus-social/nodus-backend-prune:main
+    ```
+  </TabItem>
+</Tabs>
+
+Trigger an immediate pass after lowering retention windows or cleaning up after a spam wave:
+
+```sh
+grpcurl -plaintext -d '{"work":"prune"}' 127.0.0.1:3102 nodus.control.Control/Trigger
+# Or over Unix socket:
+grpcurl -plaintext -unix /run/nodus/prune.sock -d '{"work":"prune"}' nodus.control.Control/Trigger
+```
+
+<Aside type="note" title="Do not confuse sync retention with remote status retention">
+  `NODUS_SYNC_EVENT_RETENTION_SECS` governs how long delta events stay replayable for NSP v1 peers (`410 cursor_expired` cutoff). `NODUS_REMOTE_STATUS_RETENTION_DAYS` governs cached remote post rows. Keep `sync_event` retention at least `7 days` (`604800s`) so peers experiencing brief outages catch up via delta rather than full snapshots.
+</Aside>
+
+## 4. Resource Profile & Key Env Vars
+
+| Metric | Typical Footprint |
+| --- | --- |
+| **CPU** | Near `0%` idle; brief burst once per hour |
+| **RAM** | `32–96 MiB` |
+| **Disk** | Needs read-write access to `NODUS_MEDIA_DIR` (minimal own state) |
+
+Key variables: `NODUS_DATABASE_URL`, `NODUS_MEDIA_DIR`, `NODUS_ACCOUNT_DELETE_GRACE_DAYS` (`30`), `NODUS_REMOTE_STATUS_RETENTION_DAYS` (`14`, `0` disables), `NODUS_SYNC_EVENT_RETENTION_SECS` (`604800`, min `3600`), `NODUS_TELEMETRY_SOCKET` **or** `NODUS_TELEMETRY_BIND`.
+
+## 5. Failure Blast Radius & Recovery
+
+- **If `nodus-prune` is down:** **Zero user-facing outage.** Users keep posting, reading, and federating normally. Disk usage from orphaned media and table size for `sync_event`/cached remote statuses gradually grow until `nodus-prune` restarts.
+- **Recovery:** Restart the service and optionally trigger an immediate sweep via gRPC `Control/Trigger`. Because `prune` processes bounded batches (`100` accounts, `500` remote statuses per pass), catching up after a multi-day pause takes a few hourly cycles or manual triggers without locking Postgres.
+
+**Next:** [5.3.2 nodus-scan (Content & Media Scanner) →](../service-scan/)

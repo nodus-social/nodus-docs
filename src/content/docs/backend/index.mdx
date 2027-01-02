@@ -8,7 +8,7 @@ import { Aside, Card, CardGrid, FileTree } from "@astrojs/starlight/components";
 Nodus does not put every server responsibility into one monolithic crate tree. Instead, server-side engineering is split across **three cooperating Rust workspaces** with clear dependency direction, independent database ownership, and distinct Rust editions.
 
 - **`server-sdk/` (`nodus-server-sdk`, edition 2024):** Shared ActivityPub core, HTTP signature verification, federation primitives, service-to-service authentication, extensions, and `crates/sync-protocol` (Nodus Sync Protocol v1 DTOs, SHA-256 reconciliation math, gap tracking, and the embedded `protocol.json` schema).
-- **`nodus-backend/` (edition 2021):** The instance server itself — Axum REST/streaming API, built-in OAuth 2.1 and custom OIDC auth, the single-seam PostgreSQL store and migrations (`0001`–`0097`), backfill workers, media transcoding, retention pruning, `propagator`, `sync-provider`, `sync-listener`, and the `nodus` umbrella binary.
+- **`nodus-backend/` (edition 2021):** The instance server itself — Axum REST/streaming API, built-in OAuth 2.1 and custom OIDC auth, the single-seam PostgreSQL store and migrations (`0000`–`0111`), backfill workers, media transcoding, retention pruning, `propagator`, `sync-provider`, `sync-listener`, and the `nodus` umbrella binary.
 - **`recommender/` (`nodus-recommender`, edition 2024 — retired and removed):** The previous recommendation engine (`nodus-feeds` and `nodus-calculator`) is retired from active builds and deployments pending the recommendation engine redesign; see the archived chapters in Book 4 Chapter 7.
 
 ## Workspace Dependency Map
@@ -33,7 +33,7 @@ flowchart TD
 ```
 
 <Aside type="note" title="Independent Deployments">
-  The instance server owns migrations `0001`–`0097` and runs as a complete federated Mastodon-compatible server on its own. The legacy recommender (`nodus-feed` / `nodus-calc`) is retired and removed from the active workspace.
+  The instance server owns migrations `0000`–`0111` and runs as a complete federated Mastodon-compatible server on its own. The legacy recommender (`nodus-feed` / `nodus-calc`) is retired and removed from the active workspace.
 </Aside>
 
 ## Core Architectural Principles

@@ -64,6 +64,10 @@ export default defineConfig({
                     label: "3.2 Architectural Decisions & Trade-offs",
                     slug: "overview/decisions",
                   },
+                  {
+                    label: "3.3 Data-Flow & Interactivity Contract",
+                    slug: "overview/data-flow-contract",
+                  },
                 ],
               },
             ],
@@ -310,6 +314,10 @@ export default defineConfig({
                     label: "2.3 Outbound Delivery Queue & Retention Pruning",
                     slug: "backend/delivery-and-pruning",
                   },
+                  {
+                    label: "2.4 Data Paths, Ingestion & Worker Ownership",
+                    slug: "backend/data-paths",
+                  },
                 ],
               },
               {
@@ -422,6 +430,10 @@ export default defineConfig({
                   {
                     label: "3.3 Media Framing, Sensitive Content & Keyboard Accessibility",
                     slug: "frontend-sdk/web-a11y-and-media",
+                  },
+                  {
+                    label: "3.4 Data Flow, Interactivity & Staleness Prevention",
+                    slug: "frontend-sdk/web-data-and-interactivity",
                   },
                 ],
               },

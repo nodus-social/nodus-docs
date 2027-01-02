@@ -1,0 +1,115 @@
+---
+title: 3.3 Data-Flow & Interactivity Contract
+description: Ownership rules for Nodus state on server, SDK and web so reads, actions and live updates stay predictable.
+---
+
+Nodus is a distributed social client/server system: Postgres is the server source of
+truth, the client SDK is the in-browser source of truth, and the web layer only projects
+state into components. Stale or contradictory UI usually means a second copy of state was
+created or an update path was not routed through the owning store. The rules on this page
+are the contract every subsystem follows.
+
+## Ownership Rules
+
+| Layer | Owns | Does not own |
+| --- | --- | --- |
+| **Postgres + store** | Statuses, accounts, relationships, timelines, media references, notifications, sync log | UI state or client cursors |
+| **Client SDK** | Entity stores by id, timeline/page ids + cursors, pagination state, session, capabilities, durable send queue | Server validation or SQL |
+| **Web SSR host** | Cookie session, sanitized SSR paints, `#nodus-page`/`#nodus-shell` seed islands | A second persistent entity store |
+| **Web client** | Hydration/adoption, routing/prefetch, action callbacks, transient UI state (`busy`, `error`, filters, drafts) | Authoritative server data or a private relationship cache |
+| **Background workers** | Bounded, leased, idempotent jobs that update Postgres/media and notify clients | User-facing blocking work beyond bounded request budgets |
+
+### The four anti-staleness rules
+
+1. **One owner per entity.** UI components read entities from the SDK store or public
+   bridge cache; they never keep a long-lived frozen copy of a post, account or
+   relationship. Action results are written back through one canonical store command.
+2. **Seed is cache, not authority.** SSR islands (`#nodus-page`, `#nodus-shell`) fill the
+   SDK/cache at boot, then live store values take precedence. Painted seed data is fallback
+   only and is invalidated on session/account changes.
+3. **Refreshes merge, they do not reset.** A head refresh merges new items into the held
+   page, preserves deeper cursors/history, and buffers unseen head posts behind a closable
+   "New posts" toast instead of shifting scroll. Older-page fetches advance cursors only on
+   real progress.
+4. **Repairs and live events update the same state.** Background metadata repairs
+   (emoji maps, reaction maps, counts, media) notify clients, and clients render immediate
+   derived fallbacks when metadata is still being repaired, so a reload is never required
+   to see correct data.
+
+## End-to-End Data Paths
+
+```text
+Peer/API request
+  → sanitize/validate at trust boundary
+  → Postgres transaction + outbox/sync rows + media reference edges
+  → worker delivery (AP/NSP) and cache fan-out (Valkey home ZSET)
+  → client transport read/stream
+  → SDK merge (entities, ids, cursors)
+  → web reactive projection (revision bump)
+  → rendered UI
+```
+
+### Read paths
+
+- **Signed-in app:** `web-client` → `nodus-sdk` state → `nodus-protocol` (or thin
+  Mastodon/Misskey adapter) → `nodus-backend` HTTP API. The SDK holds entities by id and
+  page/timeline ids + cursors; screens subscribe via the bridge revision signal.
+- **SSR first paint:** `web-server` resolves the cookie session, reads hydrated `/pages`
+  (or fallback multi-call reads), sanitizes HTML, renders shared components, and emits an
+  island. The browser adopts the island into the SDK store before mounting.
+- **Anonymous public pages:** `web-client/public.rs` calls same-origin `/public-api/*`,
+  which reads this origin's stored copy first and relays to the remote peer through an
+  SSRF-hardened client only when needed. `PUBLIC_*` caches are bounded and invalidated on
+  session changes.
+- **Media:** remote media is federated into local storage and referenced by the media
+  reference graph; images/emoji go through `/public-api/image` with a DB-reference
+  allowlist. Pruning uses reference edges and inactivity timestamps, never age-only
+  deletion.
+
+### Interactivity path
+
+Every interaction follows the same shape:
+
+```text
+user action → UI callback (busy/error) → transport mutation
+           → authoritative server response / live event
+           → one SDK store command → revision → all views repaint
+```
+
+Examples: favourite/reaction/vote/edit upsert the status entity; delete dispatches
+`StatusRemoved` and evicts caches; follow/mute/block updates a shared relationship store;
+profile edits upsert the account entity. Screens never maintain a competing relationship
+or post copy.
+
+### Live updates
+
+Signed-in clients can receive user SSE events and—on Nodus—Client Sync WebSocket frames.
+Both carry the same entity identity/version; the client deduplicates by event identity and
+applies each entity update once. Updates arriving while a screen is open patch the entity
+store; updates arriving before a page exists are buffered or fetched when that page mounts.
+Streaming is process-local per API replica; single-replica streaming or cross-replica
+fan-out is an explicit deployment concern.
+
+## Server Background Paths
+
+Workers are bounded, leased/advisory-locked and observable:
+
+| Area | Owner | Lock/method |
+| --- | --- | --- |
+| Federation/AP delivery | outbox | DB lease (`SKIP LOCKED`) |
+| Sync provider/listener | NSP services | lease reuse + cursor/ack tracking |
+| Media preview/emoji/metadata repair | media preview sweep | advisory lock, batch + retry cooldown |
+| Home cache | API fan-out | Valkey ZSET + invalidation pub/sub |
+| Follow freshness/backfill | API workers | per-host budgets, backoff, cursors |
+| Prune/scan/media repair | role services | DB claims/advisory or leader election |
+
+## Security Boundaries
+
+- Sanitize HTML/display text at every ingest path (ActivityPub, Misskey API, outbox,
+  thread crawl **and** NSP payload apply).
+- All outbound peer/media/key fetches use DNS-pinned public-address validation with
+  timeouts, redirect policy and byte caps.
+- Auth routes and write/upload routes are rate-limited and logged; OAuth confidential
+  clients authenticate; redirects stay local; OIDC state/token validation is mandatory or
+  the flow is disabled.
+- Image proxy and internal listeners are allowlisted/authenticated or loopback-bound.

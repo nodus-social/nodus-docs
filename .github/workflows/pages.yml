@@ -36,7 +36,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         if: github.event_name == 'workflow_dispatch'
 
       - uses: denoland/setup-deno@v2
@@ -44,7 +44,7 @@ jobs:
         with:
           deno-version: v2.x
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         if: github.event_name == 'workflow_dispatch'
         with:
           node-version: "24"

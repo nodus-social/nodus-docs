@@ -1,0 +1,99 @@
+---
+title: 2.4 Backend Data Paths, Ingestion & Worker Ownership
+description: Canonical backend data flows from federation/API ingest through storage, delivery, media, caching, sync and background repair.
+---
+
+This chapter maps every backend data path and the ownership/locking rule for background
+work. Treat it as the source map when changing ingest, storage or workers.
+
+## 1. Inbound Data Paths
+
+### ActivityPub inbox
+1. `/inbox` / `/users/{name}/inbox` verifies HTTP signature (key owner == actor,
+   domain/instance/remote moderation policy, SSRF-safe key fetch).
+2. `ingest_activity` dispatches Follow/Undo/Like/EmojiReact/Announce/Create/Delete/
+   Update/Block/Flag/Move/Accept/Reject.
+3. `Create`/`Update` notes sanitize HTML and display text, validate quotes/polls/media/
+   mentions/emoji, upsert status/account rows in store, record inline counts, enqueue media
+   previews and fan out home timelines.
+4. Failures are rejected without partial visible writes where transaction boundaries allow;
+   remote fetches use per-host budgets/backoff.
+
+### Misskey / backfill / thread paths
+- Profile metadata and first page are fetched on demand (bounded); older profile pages are
+  fetched around the explicit cursor note (`users/notes untilId`), stored, and re-read in
+  canonical `(created_at, id)` order. There is no speculative full-history drain.
+- Thread/profile/graph backfill uses persisted cursors, per-host cooldowns and bounded
+  budgets. Misskey native endpoints are preferred with AP fallback.
+- Remote live timelines share one WebSocket per host per API replica; incoming notes are
+  ingested through the same sanitize/store path.
+
+### NSP sync provider/listener
+- Provider emits public-only `sync_event` rows with monotonic versions; `/snapshot`,
+  `/delta`, `/reconcile/*` and `/fetch` require active lease + granted scope + policy.
+- Listener reuses an existing lease until near expiry, advances cursor only on successful
+  apply, and applies remote payloads through the **same sanitize/validation pipeline** as
+  AP ingest (never trusts peer `content_html`/display text verbatim).
+- Apply writes version + payload atomically and respects public visibility/moderation.
+
+## 2. Storage & Canonical Ordering
+
+- `crates/store` is the only SQL/migrations seam.
+- Status timeline/profile/feed queries use `(created_at DESC, id DESC)` keyset bounds with
+  cursor row resolution by key, not id-only assumptions.
+- Home fan-out writes `timeline_entry` rows and Valkey ZSET scores equal to
+  `created_at` milliseconds; cached and SQL top-up rows merge in canonical order.
+- Migrations under `crates/store/migrations/` run at service boot under a DB advisory lock;
+  readiness must reflect expected schema head, not merely "some migration applied".
+- Heavy table rewrites/indexes should be batched or concurrent where operationally
+  possible before release.
+
+## 3. Outbound Federation & Sync Dedup
+
+1. Domain mutation inserts status/account rows and outbox delivery rows atomically.
+2. `sync_emit` records public NSP upsert/delete events.
+3. Outbox worker claims lease rows, signs requests and delivers:
+   - if an active NSP lease covers a public scope, redundant AP push is suppressed;
+   - control and non-public activities remain on AP;
+   - failures retry with bounded backoff/attempt cap.
+4. Home fan-out notifies local timelines through SQL rows + Valkey cache + live hub.
+
+## 4. Media Path
+
+- Uploads are size/type checked, content-addressed, optionally cluster-replicated, then
+  processed into preview/compressed variants (pending → ready/failed).
+- Remote media metadata rows are federated in background into local bytes plus
+  `media_reference` edges.
+- Serving supports immutable cache headers and byte ranges; prune deletes only media
+  unreferenced by live rows and eligible by retention/touch policy; failed reads never
+  delete and pruned references can be resurrected on demand.
+- Long-term stabilization bounds upload bandwidth/memory, per-account quota/disk safety,
+  transcoding concurrency and media serving streaming.
+
+## 5. Background Ownership Matrix
+
+| Path | Lock/claim | Notes |
+| --- | --- | --- |
+| Outbox delivery | `federation_delivery` lease | Per-row claim, retry/backoff, max attempts |
+| WebPush / auth mail | table lease/claim | Drained by API loop |
+| Follow freshness | advisory lock | Polls followed remote authors for freshness |
+| Media/emoji/link/reaction repair | DB advisory lock + batch cursor + retry cooldown | Runs metadata repairs before slow media downloads |
+| Variant backfill | DB advisory lock | Separate loop from remote federation |
+| Blocklist sweep | DB advisory lock/leader | Stabilization item if currently process-local |
+| Admin blurhash recompute | DB advisory lock/leader | Avoid duplicate replica work |
+| Media cluster repair | leader election | One node repairs cluster bytes |
+| Sync listener | NSP lease | Reuse existing lease; bounded catch-up/poll |
+| Prune | batch/claim discipline | Tombstones, old statuses, media, NSP compaction |
+
+Every new worker must declare: trigger, ownership lock, batch/size budget, retry/backoff,
+shutdown behaviour, and metrics/log events.
+
+## 6. Cache & Event Invalidation
+
+- Valkey home cache and invalidation are disposable acceleration; Postgres can rebuild.
+- `notify_status_changed` publishes status presentation updates when metadata changes
+  (reaction maps, emoji federation/repair, counts) so live clients update without reload.
+- Derived fallbacks (e.g. Misskey `/emoji/{name}.webp`) keep views rendering while a repair
+  is still in flight.
+- Multi-replica live hubs are process-local: either keep a single streaming API replica or
+  add Valkey/DB pub/sub before scaling streaming methods across replicas.

@@ -1,0 +1,78 @@
+---
+title: 3.4 Data Flow, Interactivity & Staleness Prevention
+description: How Nodus web SSR/CSR, bridge, SDK store and actions deliver predictable live state.
+---
+
+The web frontend is split into three jobs:
+
+```text
+SSR host (web-server)   : cookie session, server reads, sanitized paint + seed islands
+Bridge/client runtime   : adopt seed, SDK wiring, transport/actions, public relay caches
+UI (ui/pages/route/shell): pure reactive projection of runtime/store state
+```
+
+## Ownership Contract
+
+| Data | Source of truth | Projection rule |
+| --- | --- | --- |
+| Status/account entity | SDK entity store (`AppState.statuses/accounts`) | Read reactively via bridge revision; no frozen long-lived copies |
+| Timeline/page ids + cursor | SDK `timelines`/`pages` | Merge head preserves deeper cursor/history; pages store ids not copies |
+| Relationship/follow state | shared bridge relationship store | One map read by profile/thread/list/directory views |
+| Cookie/SSR session | web-server `Sessions` + browser localStorage record | `/api/session` idempotent for same host/token; no rotation race on F5 |
+| Public anonymous pages | `PUBLIC_*` caches + SDK entity store | Bounded/evictable; invalidated on session change; writes upsert entities |
+| UI transient state | component signals | `busy`, `error`, open/closed, filters, drafts only; reset correctly |
+
+### Anti-staleness rules
+
+1. **Seed data is fallback.** After island adoption (`bridge::seed`), `runtime` reads live
+   SDK store first; `PAINTED`/`THREAD_CONTEXT` are used only when the store has no value.
+2. **Action results are canonical store writes.** Every `ActionResult` variant maps to a
+   single SDK command: statuses/polls/edits → status entity upsert; deletes →
+   `StatusRemoved` + cache eviction; profile updates → account upsert; follow/mute/block →
+   shared relationship store. Screens update only transient UI state.
+3. **Cards repaint from store changes.** A card keeps transient action state but syncs
+   `shown` from the store when its entity changes, including live edits, emoji repairs,
+   reaction counts and deleted statuses.
+4. **New head posts never shift the view.** Fresh head pages/live updates buffer unseen
+   posts; a closable top toast offers to merge them while preserving cursor and scroll.
+5. **Prefetch is one page ahead and identity-checked.** Prefetch caches only for the same
+   session identity; payloads are reused without refetching and the following page is
+   requested only when the current page is actually opened.
+6. **Live delivery is deduped.** SSE and Client Sync WebSocket share one update path per
+   entity; duplicate delivery must not double-apply or double-notify watchers.
+
+## SSR/Hydration Contract
+
+- Data-bearing routes render shared component trees and emit `#nodus-page` JSON islands;
+  shell routes emit `#nodus-shell` and hydrate via `ShellRoot` when hydration is enabled.
+- `StatusCard` construction is shared between server rows, hydration and live client
+  cards so node sequence/classes/slots stay identical; interactive-only controls are
+  gated without changing the SSR tree shape.
+- Public/anonymous routes use the same island adoption path while their reads go through
+  `/public-api/*`; the server relays only SSRF-safe/allowlisted targets and references.
+
+## Public Media & Emoji Path
+
+- Remote profile pictures, media, and custom emoji images are rewritten to
+  `/public-api/image?url=...` when on another origin.
+- The proxy validates URL host/IP, accepts only allowed raster content types and only URLs
+  referenced by live DB rows (account/status emoji, media, previews, reaction maps or
+  derived content tokens).
+- Derived Misskey local emoji URLs (`https://{host}/emoji/{name}.webp`) render immediately
+  while the backend repairs/federates the stored emoji; a transient reference-check failure
+  is never cached as a permanent denial.
+- Content emoji missing from a freshly ingested post get a derived fallback, and store
+  updates from background repair repaint mounted cards without a manual reload.
+
+## Interactivity Map
+
+| Interaction | Transport path | Canonical state update |
+| --- | --- | --- |
+| Favourite, boost, bookmark, reaction | web bridge action → adapter | status upsert |
+| Poll vote / attendance | body callback → actions | poll/status upsert |
+| Reply / compose / edit | composer / editor → actions | status upsert + timeline refresh |
+| Delete | menu/compose | `StatusRemoved` + home cache eviction |
+| Follow/mute/block | profile/thread/list controls | shared relationship store + block purge |
+| Profile filters/tabs/sort | profile screen | page/timeline merge + one-page preload |
+| New post toast | timeline stream/refresh | buffered head merge preserving cursor/scroll |
+| Sign-in / session switch | `/api/session` + SDK session | clear view caches, re-announce idempotently |
